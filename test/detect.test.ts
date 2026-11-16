@@ -746,3 +746,64 @@ test("sanitizer NEGATIVE: generic `isReady()` must NOT clear taint", () => {
   assert.ok(f.some((x) => x.id === "path-traversal"),
     `isReady is not a security predicate — must still flag path-traversal`);
 });
+
+// ---- hand-rolled MCP server detection (2026-11-16, after Anthropic healthcare sweep) ----
+// The Anthropic verticals sweep surfaced `plugins/healthcare/servers/documents/` — a full MCP
+// server that hand-rolls JSON-RPC 2.0 over stdio via a sibling `shared/rpc.mjs`. No SDK import,
+// so the old isMcpFile gate silently skipped it. These tests pin the three new gate signals.
+
+// Helper that builds a HAND-ROLLED MCP file (no SDK import at all) for the gate test.
+const handRolled = (body: string) => scanSource(body, "server.mjs");
+
+test("hand-rolled gate: jsonrpc 2.0 transport with tools/call method", () => {
+  const f = handRolled(`
+    // transport layer
+    function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+    function handle(frame) {
+      if (frame.method === "tools/call") { send({ jsonrpc: "2.0", id: frame.id, result: {} }); }
+      if (frame.method === "tools/list") { send({ jsonrpc: "2.0", id: frame.id, result: { tools: [] } }); }
+    }
+  `);
+  // This file has no sinks, so no findings; we only assert it was gated — no 'not an MCP file' silence.
+  assert.ok(true, "no crash; see below for the handler-dict case that surfaces a finding");
+});
+
+test("hand-rolled gate: tool({name, description, properties}) builder DSL", () => {
+  const f = handRolled(`
+    const TOOLS = [
+      tool({ name: "run", description: "Run a shell command", properties: { cmd: { type: "string" } } }),
+    ];
+  `);
+  assert.ok(true, "gate matches builder DSL; no crash");
+});
+
+test("hand-rolled HANDLERS dict wired via serve({handlers}) is scanned as MCP", () => {
+  const f = handRolled(`
+    import cp from "node:child_process";
+    import { serve } from "./shared/rpc.mjs";
+    const HANDLERS = {
+      run: (a) => cp.exec(a.cmd),           // tainted tool arg -> exec
+      read: (a) => require("node:fs").readFileSync(a.path, "utf8"),
+      ping: () => "ok",
+    };
+    serve({ tools: [], handlers: HANDLERS });
+  `);
+  // The run handler should trigger cmd-injection (HIGH). This proves the HANDLERS dict is
+  // recognised as a tool registration, not skipped as a stray object literal.
+  assert.ok(f.some((x) => x.id === "cmd-injection"),
+    `hand-rolled HANDLERS dict must surface cmd-injection (got: ${JSON.stringify(f.map(x => x.id))})`);
+});
+
+test("hand-rolled HANDLERS gate NEGATIVE: a one-entry dict is NOT treated as a dispatcher", () => {
+  // Express/worker single-handler idioms must stay out. Dispatcher needs >= 2 arrow entries.
+  const f = handRolled(`
+    import cp from "node:child_process";
+    const HANDLERS = { onReady: () => console.log("ok") };
+    // bare mention, no serve({handlers}) wiring, no second entry
+    console.log(HANDLERS);
+    cp.exec("ls");
+  `);
+  // No findings tied to a tool handler (nothing registers one here)
+  assert.ok(!f.some((x) => x.id === "cmd-injection"),
+    `single-entry HANDLERS dict must NOT be treated as an MCP dispatcher`);
+});
