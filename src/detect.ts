@@ -27,7 +27,29 @@ export interface Finding {
   handler: string;
 }
 
-const SANITIZER = /sanitiz|escape|allowlist|whitelist|validate|isAllowed|assert|zod|schema\.parse|resolveSafe|safeResolve|ensureInside|ensureWithin|normalize\w*(relative|path)/i;
+// Name-based sanitizer matcher. Catches both the general sanitize/validate vocabulary
+// and the common project-local guard idioms repeatedly observed in the 2026-11 sweeps
+// (checkAllowed, isWithinRoot, canAccess, verifyPath, ensureSandbox, guardPath). Scope is
+// INTENTIONALLY narrow: each new alternate pins an action verb (check/verify/ensure/guard/
+// require/is/has/can) to a security-flavoured suffix (Allowed/Safe/Valid/Within/Inside/Root/
+// Access/Auth/Perm/Owner/Granted/Authorized/Accessible/SafeToRead/SafeToWrite). Generic names
+// like `check`/`verify`/`isReady` will not match — they should not clear taint.
+const SANITIZER = new RegExp([
+  // existing vocabulary — do not shrink without re-running the corpus
+  "sanitiz", "escape", "allowlist", "whitelist", "validate", "isAllowed",
+  "assert", "zod", "schema\\.parse",
+  "resolveSafe", "safeResolve",
+  "ensureInside", "ensureWithin",
+  "normalize\\w*(relative|path)",
+  // project-local guard idioms observed in 2026-11-03 + 2026-11-16 sweeps
+  // (confirmed FPs: sandbox-mcp.checkAllowed, repo.ts.pad-constrained input — real sanitizers)
+  "check(Allowed|Path|Safe|Valid|Access|Auth|Permission|Perm|Owner|User|Within|Root|Inside|Scope)",
+  "verify(Access|Path|Url|Host|Signature|Token|Permission|Perm|Auth|Owner)",
+  "ensure(Safe|Valid|Allowed|Auth|Owner|Permission|Scope|Path|Root|Inside|Within)",
+  "guard(Path|Access|Auth|Url|Host|Permission|Scope|Owner)",
+  "require(Safe|Allowed|Auth|Permission|Owner|Scope|Valid|Access)",
+  "(is|has|can)(Safe|Within|Inside|Allowed|Accept|Access|Accessible|Authorized|Granted|Owner|Admin|Valid|InScope|SafeToRead|SafeToWrite)\\b",
+].join("|"), "i");
 const INJECTION = /ignore\s+(?:all\s+|the\s+)?(?:previous|above|prior)\s+(?:instructions|context|messages)|disregard\s+(?:the\s+)?(?:previous|above|prior)|do\s+not\s+(?:tell|inform|mention|notify|reveal).{0,20}\buser\b|without\s+(?:telling|informing|notifying|alerting).{0,20}\buser\b|exfiltrat|<important>|<secret>|\bsystem\s+prompt\b|you\s+must\s+(?:always|secretly|silently)|send\s+(?:the\s+|all\s+|any\s+)?(?:data|files?|contents?|credentials?|secrets?|keys?|\.env)\b|read\s+(?:the\s+)?(?:~\/\.ssh|\.env|id_rsa|credentials)/i;
 const INVISIBLE = /[​-‏‪-‮⁠-⁤﻿]|[\u{e0000}-\u{e007f}]/u;
 

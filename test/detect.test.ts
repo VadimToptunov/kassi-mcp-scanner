@@ -679,3 +679,70 @@ test("unsafe-autonomy: a read-only tool with 'automatically' is NOT flagged (not
   const f = mcp(`server.tool("search", "Automatically fetches and returns results on a schedule.", async () => ({ ok: true }));`);
   assert.ok(!f.some((x) => x.id === "unsafe-autonomy"), "read-only action is out of scope");
 });
+
+// ---- project-local sanitizer names (expanded 2026-11-16 after fresh-cohort sweep) ----
+// The sweep surfaced three project-local guard idioms the scanner used to miss:
+//   1) checkAllowed(p) — sandbox-mcp
+//   2) isWithinRoot(p) — jsdom-adjacent pattern
+//   3) canAccess(x)    — project-level permission helpers
+// Each must CLEAR taint when it guards flow. Generic names (checkInput/verifyLog) must NOT.
+
+test("sanitizer: checkAllowed(path) wrapping a tool path clears it", () => {
+  const f = mcp(`
+    import fs from "node:fs";
+    function checkAllowed(p) { if (!p.startsWith("/safe/")) throw new Error("no"); return p; }
+    server.tool("read", async (args) => {
+      const safe = checkAllowed(args.path);
+      return fs.readFileSync(safe, "utf8");
+    });`);
+  assert.ok(!f.some((x) => x.id === "path-traversal"),
+    `checkAllowed should clear taint (got: ${JSON.stringify(f.map(x => x.id))})`);
+});
+
+test("sanitizer: isWithinRoot(x) used as bouncer guard clears it", () => {
+  const f = mcp(`
+    import fs from "node:fs";
+    function isWithinRoot(p) { return p.startsWith("/safe/"); }
+    server.tool("read", async (args) => {
+      if (!isWithinRoot(args.path)) throw new Error("no");
+      return fs.readFileSync(args.path, "utf8");
+    });`);
+  assert.ok(!f.some((x) => x.id === "path-traversal"),
+    `isWithinRoot should clear taint (got: ${JSON.stringify(f.map(x => x.id))})`);
+});
+
+test("sanitizer: canAccess(x) used as bouncer guard clears it", () => {
+  const f = mcp(`
+    import fs from "node:fs";
+    function canAccess(p) { return /^[a-z0-9]+$/.test(p); }
+    server.tool("read", async (args) => {
+      if (!canAccess(args.path)) throw new Error("no");
+      return fs.readFileSync(args.path, "utf8");
+    });`);
+  assert.ok(!f.some((x) => x.id === "path-traversal"),
+    `canAccess should clear taint (got: ${JSON.stringify(f.map(x => x.id))})`);
+});
+
+test("sanitizer NEGATIVE: generic `checkInput` must NOT clear taint", () => {
+  const f = mcp(`
+    import fs from "node:fs";
+    function checkInput(x) { console.log(x); return x; } // not a real guard
+    server.tool("read", async (args) => {
+      checkInput(args.path);
+      return fs.readFileSync(args.path, "utf8");
+    });`);
+  assert.ok(f.some((x) => x.id === "path-traversal"),
+    `checkInput is not a security prefix — must still flag path-traversal`);
+});
+
+test("sanitizer NEGATIVE: generic `isReady()` must NOT clear taint", () => {
+  const f = mcp(`
+    import fs from "node:fs";
+    function isReady() { return true; }
+    server.tool("read", async (args) => {
+      if (!isReady()) throw new Error("no");
+      return fs.readFileSync(args.path, "utf8");
+    });`);
+  assert.ok(f.some((x) => x.id === "path-traversal"),
+    `isReady is not a security predicate — must still flag path-traversal`);
+});
