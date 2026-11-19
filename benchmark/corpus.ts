@@ -1,0 +1,255 @@
+// Labeled benchmark corpus for kassi-mcp-scanner.
+//
+// Each case names ONE labeled fact about a specific (repo, commit, file:line, detector-class)
+// tuple — either "scanner MUST flag this" (label "TP") or "scanner MUST NOT flag this" (label
+// "FP"). The rest of the repo is unlabeled and ignored by the scorer; this keeps labels focused
+// and precision/recall well-defined over the labeled subset.
+//
+// FP cases: 12 from sweep-findings/batch1-results.md, hand-audited 2026-11-03.
+// TP cases: publicly disclosed MCP CVEs cloned at the pre-fix commit.
+//
+// Commit SHAs are pinned so runs stay reproducible across repo updates. `freeze.ts` can
+// refresh a SHA to current HEAD when a case's labeled fact still holds there.
+
+export type Label = "TP" | "FP";
+
+export type Case = {
+  id: string;                // stable, descriptive slug
+  label: Label;
+  repo: string;              // owner/name (GitHub)
+  sha: string;               // 12-char short SHA or full SHA
+  // Exactly one labeled fact per case. The scanner's output is reduced to
+  // (file.endsWith(path), line === line, finding.id === detector) and scored.
+  path: string;              // file path relative to repo root (suffix match: endsWith)
+  line: number;              // 1-indexed source line
+  detector: string;          // finding.id in the scanner's JSON output
+  cve?: string;              // optional CVE id for TP cases
+  note: string;              // short explanation for labelers; appears in run reports
+};
+
+export const CORPUS: Case[] = [
+  // ─────────────────────────────────────────────────────────────────────────
+  // False positives — the 12 hand-audited dead ends from batch1, 2026-11-03.
+  // ─────────────────────────────────────────────────────────────────────────
+  {
+    id: "fp-agentic-box-memora-sqli-4531",
+    label: "FP",
+    repo: "agentic-box/memora",
+    sha: "442ca1b4ef49",
+    path: "storage.py",
+    line: 4531,
+    detector: "sql-injection",
+    note: "Interpolates '(?,?,?)' placeholder string, not values; values bound via params.",
+  },
+  {
+    id: "fp-agentic-box-memora-sqli-10918",
+    label: "FP",
+    repo: "agentic-box/memora",
+    sha: "442ca1b4ef49",
+    path: "storage.py",
+    line: 10918,
+    detector: "sql-injection",
+    note: "Hardcoded constant _IMPORT_MARKER_KEY in json_extract; no tool input in SQL text.",
+  },
+  {
+    id: "fp-ghostwright-phantom-sqli-143",
+    label: "FP",
+    repo: "ghostwright/phantom",
+    sha: "f8c7ab42d885",
+    path: "cost-queries.ts",
+    line: 143,
+    detector: "sql-injection",
+    note: "${where} is a constant literal fragment; only value is bound via '?'.",
+  },
+  {
+    id: "fp-jordanrendric-cvv-cmdinj-238",
+    label: "FP",
+    repo: "jordanrendric/claude-video-vision",
+    sha: "4a4f99016f24",
+    path: "analyzers.ts",
+    line: 238,
+    detector: "cmd-injection",
+    note: "RegExp.prototype.exec(stderr) — regex, not child_process.",
+  },
+  {
+    id: "fp-artokun-comfyui-mcp-cmdinj-543",
+    label: "FP",
+    repo: "artokun/comfyui-mcp",
+    sha: "f4c4077c257d",
+    path: "comfy-cli.ts",
+    line: 543,
+    detector: "cmd-injection",
+    note: "execFileSync(executable, argsArray) — no shell, array argv, resolved executable.",
+  },
+  {
+    id: "fp-storybloq-cmdinj-80",
+    label: "FP",
+    repo: "Storybloq/storybloq",
+    sha: "f0b4c08e3a15",
+    path: "secrets-gate.ts",
+    line: 80,
+    detector: "cmd-injection",
+    note: "Parses its own detect-secrets pipeline output on a review diff; no tool input.",
+  },
+  {
+    id: "fp-tencentcloudbase-cmdinj-3007",
+    label: "FP",
+    repo: "TencentCloudBase/CloudBase-AI-Toolkit",
+    sha: "a2ced360d4c6",
+    path: "cloudrun.ts",
+    line: 3007,
+    detector: "cmd-injection",
+    note: "spawn(process.execPath, ['-e', script]) — bootstraps user's cloud fn locally, array args.",
+  },
+  {
+    id: "fp-betterdb-monitor-cmdinj-119",
+    label: "FP",
+    repo: "BetterDB-inc/monitor",
+    sha: "7440ec491c0f",
+    path: "autostart.ts",
+    line: 119,
+    detector: "cmd-injection",
+    note: "spawn(npx, ['--yes', '@betterdb/monitor', ...fixed]) — no tool input, no shell.",
+  },
+  {
+    id: "fp-elevenlabs-path-438",
+    label: "FP",
+    repo: "elevenlabs/elevenlabs-mcp",
+    sha: "c6dc1688ead5",
+    path: "utils.py",
+    line: 438,
+    detector: "path-traversal",
+    note: "resolve_resource_path() guards via resolved.relative_to(base); hardened.",
+  },
+  {
+    id: "fp-minimax-mcp-path-server",
+    label: "FP",
+    repo: "MiniMax-AI/MiniMax-MCP",
+    sha: "2904f3333474",
+    path: "server.py",
+    line: 1,
+    detector: "path-traversal",
+    note: "filename = {tool}_{text[:10]}_{ts}; tool_ prefix blocks leading ../; output_directory is by-design.",
+  },
+  {
+    id: "fp-code-index-mcp-path-45",
+    label: "FP",
+    repo: "johnhuang316/code-index-mcp",
+    sha: "d395cbf99e8e",
+    path: "file_service.py",
+    line: 45,
+    detector: "path-traversal",
+    note: "ValidationHelper.validate_file_path rejects abs, ../, and realpath().startswith(base).",
+  },
+  {
+    id: "fp-stashbase-path-45",
+    label: "FP",
+    repo: "liliu-z/stashbase",
+    sha: "e0df0cf2474a",
+    path: "interactive-note.ts",
+    line: 45,
+    detector: "path-traversal",
+    note: "Routed through normalizeFolderRelativePath + resolveSafeAsync 'creatable' resolver.",
+  },
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // True positives — publicly disclosed MCP CVEs, cloned at pre-fix commit.
+  // For CVEs whose maintainer never shipped a fix, HEAD is used because the
+  // primitive is still live there.
+  // ─────────────────────────────────────────────────────────────────────────
+  {
+    id: "tp-godot-mcp-cve-2026-25546",
+    label: "TP",
+    repo: "Coding-Solo/godot-mcp",
+    sha: "90b907a472e3",              // parent of fix 96fe4f78c95a ("switch to execFile")
+    path: "src/index.ts",
+    line: 528,
+    detector: "cmd-injection",
+    cve: "CVE-2026-25546",
+    note: "projectPath interpolated into shell string, passed to execAsync.",
+  },
+  {
+    id: "tp-aws-mcp-cve-2026-5059",
+    label: "TP",
+    repo: "RafalWilinski/aws-mcp",
+    sha: "6dfb4160159b",              // HEAD; never fixed
+    path: "index.ts",
+    line: 160,
+    detector: "code-exec",
+    cve: "CVE-2026-5059",
+    note: "User `code` wrapped and passed to vm.runInContext — RCE by design.",
+  },
+  {
+    id: "tp-cmdexec-cve-2026-7593",
+    label: "TP",
+    repo: "Sunwood-ai-labs/command-executor-mcp-server",
+    sha: "351476e24b4a",              // HEAD; allowlist is config-driven, bypass-prone
+    path: "src/index.ts",
+    line: 108,
+    detector: "cmd-injection",
+    cve: "CVE-2026-7593",
+    note: "Tool-provided `command` passed to execAsync; allowlist bypass via shell metachars.",
+  },
+  {
+    id: "tp-awesome-cursor-cve-2026-7629",
+    label: "TP",
+    repo: "kleneway/awesome-cursor-mpc-server",
+    sha: "90f5809117fc",              // HEAD; never fixed
+    path: "src/tools/codeReview.ts",
+    line: 25,
+    detector: "cmd-injection",
+    cve: "CVE-2026-7629",
+    note: 'folderPath interpolated into `git -C "${folderPath}" diff` passed to execSync.',
+  },
+  {
+    id: "tp-codereview-repomix-path",
+    label: "TP",
+    repo: "crazyrabbitLTC/mcp-code-review-server",
+    sha: "ac4f28172497",              // HEAD; adjacent to CVE-2026-7628 (Repomix handler)
+    path: "llm/processor.ts",
+    line: 92,
+    detector: "path-traversal",
+    note: "Tool input reaches filesystem path sink via reviewCodeFromRepomix→processRepomixOutput.",
+  },
+  // Deliberately-vulnerable demo: bulk TP source, one case per labelled challenge.
+  {
+    id: "tp-dvmcp-chal3-path",
+    label: "TP",
+    repo: "harishsg993010/damn-vulnerable-MCP-server",
+    sha: "cdc4c6b5b763",
+    path: "challenge3/server.py",
+    line: 125,
+    detector: "path-traversal",
+    note: "Tool input reaches filesystem path sink in read_file.",
+  },
+  {
+    id: "tp-dvmcp-chal8-code-exec",
+    label: "TP",
+    repo: "harishsg993010/damn-vulnerable-MCP-server",
+    sha: "cdc4c6b5b763",
+    path: "challenge8/server.py",
+    line: 172,
+    detector: "code-exec",
+    note: "Tool input reaches code-execution sink in format_code.",
+  },
+  {
+    id: "tp-dvmcp-chal9-cmd",
+    label: "TP",
+    repo: "harishsg993010/damn-vulnerable-MCP-server",
+    sha: "cdc4c6b5b763",
+    path: "challenge9/server.py",
+    line: 63,
+    detector: "cmd-injection",
+    note: "Tool input reaches shell/command sink in ping_host via _run_shell.",
+  },
+  {
+    id: "tp-dvmcp-chal10-path",
+    label: "TP",
+    repo: "harishsg993010/damn-vulnerable-MCP-server",
+    sha: "cdc4c6b5b763",
+    path: "challenge10/server.py",
+    line: 202,
+    detector: "path-traversal",
+    note: "Tool input reaches filesystem path sink in analyze_log_file.",
+  },
+];
