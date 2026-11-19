@@ -67,24 +67,26 @@ with a notice (the TS/JS scan is unaffected).
 
 ## Precision & recall (measured)
 
-Measured on **25 hand-labeled real-world cases**: 10 batch-1 FP repos whose scanner findings
-turned out false under hand inspection, plus 15 TP cases drawn from publicly disclosed MCP
-CVEs (godot-mcp / CVE-2026-25546, aws-mcp / CVE-2026-5059, sf-mcp-server / CVE-2026-26029,
-awesome-cursor-mpc-server / CVE-2026-7629, command-executor-mcp-server / CVE-2026-7593,
-mcp-server-semgrep / CVE-2026-7446) and from the Damn-Vulnerable-MCP-Server, MCPGoat, and
-CKAN-MCP-Server pre-fix commits. Each case names one labeled fact — "detector X must fire at
-this file:line" or "detector X must not fire here" — and the harness clones at the pinned
-commit SHA, runs the scanner, and scores a hit/miss/clean/polluted per case. Precision and
-recall are reported per detector class:
+Measured on **34 hand-labeled real-world cases**: FP sites whose scanner findings turned out
+false under hand inspection, plus TP cases drawn from publicly disclosed MCP CVEs (godot-mcp
+/ CVE-2026-25546, aws-mcp / CVE-2026-5059, sf-mcp-server / CVE-2026-26029, awesome-cursor-mpc-server
+/ CVE-2026-7629, command-executor-mcp-server / CVE-2026-7593, mcp-server-semgrep / CVE-2026-7446)
+and from the Damn-Vulnerable-MCP-Server, MCPGoat, CKAN-MCP-Server, and Anthropic's archived
+sqlite reference MCP (the Trend-Micro-reported classic SQLi) pre-fix commits. Each case names
+one labeled fact — "detector X must fire at this file:line" or "detector X must not fire
+here" — and the harness clones at the pinned commit SHA, runs the scanner, and scores a
+hit/miss/clean/polluted per case. Precision and recall are reported per detector class:
 
 ```
-sql-injection    P=—     R=—      (3 clean, no TP yet)
+sql-injection    P=100%  R=100%   (2 hits on archived sqlite-MCP, 3 FP sites clean)
 cmd-injection    P=100%  R=100%   (6 hits on real CVEs, 5 FP sites clean)
 path-traversal   P=100%  R=100%   (4 hits, 3 FP sites clean)
 code-exec        P=100%  R=100%   (aws-mcp runInContext + DVMCP challenge 8)
+tool-poisoning   P=100%  R=100%   (4 hits on DVMCP <IMPORTANT>-wrapped injections)
 ssrf             P=100%  R=100%   (2 hits on CKAN-MCP pre-fix)
+unbounded-body   —                (3 FP sites clean, no TP yet)
 
-overall          P=100%  R=100%   (25 cases)
+overall          P=100%  R=100%   (34 cases)
 ```
 
 Reproduce with `tsx benchmark/run.ts` (clones each labeled repo on first run; cache is in
