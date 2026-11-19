@@ -65,6 +65,32 @@ python3 py/mcpscan.py server.py               # Python analyzer standalone (emit
 Python files are handed to `py/mcpscan.py` via `python3`; if `python3` isn't installed they're skipped
 with a notice (the TS/JS scan is unaffected).
 
+## Precision & recall (measured)
+
+Measured on **25 hand-labeled real-world cases**: 10 batch-1 FP repos whose scanner findings
+turned out false under hand inspection, plus 15 TP cases drawn from publicly disclosed MCP
+CVEs (godot-mcp / CVE-2026-25546, aws-mcp / CVE-2026-5059, sf-mcp-server / CVE-2026-26029,
+awesome-cursor-mpc-server / CVE-2026-7629, command-executor-mcp-server / CVE-2026-7593,
+mcp-server-semgrep / CVE-2026-7446) and from the Damn-Vulnerable-MCP-Server, MCPGoat, and
+CKAN-MCP-Server pre-fix commits. Each case names one labeled fact — "detector X must fire at
+this file:line" or "detector X must not fire here" — and the harness clones at the pinned
+commit SHA, runs the scanner, and scores a hit/miss/clean/polluted per case. Precision and
+recall are reported per detector class:
+
+```
+sql-injection    P=—     R=—      (3 clean, no TP yet)
+cmd-injection    P=100%  R=100%   (6 hits on real CVEs, 5 FP sites clean)
+path-traversal   P=100%  R=100%   (4 hits, 3 FP sites clean)
+code-exec        P=100%  R=100%   (aws-mcp runInContext + DVMCP challenge 8)
+ssrf             P=100%  R=100%   (2 hits on CKAN-MCP pre-fix)
+
+overall          P=100%  R=100%   (25 cases)
+```
+
+Reproduce with `tsx benchmark/run.ts` (clones each labeled repo on first run; cache is in
+`.benchmark-cache/`). See [`benchmark/README.md`](benchmark/README.md) for the labeling
+format and how to add a case.
+
 ## Honest scope
 
 - **Cross-function / cross-file resolution (TS/JS *and* Python):** real servers register a thin wrapper

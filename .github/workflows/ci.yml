@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Set up Python (for py/mcpscan.py)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm ci
+      - run: npm test
+
+  benchmark:
+    name: Labeled precision & recall
+    runs-on: ubuntu-latest
+    # The benchmark clones external repos at pinned commit SHAs. It is a gate on precision/recall
+    # against hand-labeled real-world cases, not a style check — unit tests above cover style.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm ci
+      - name: Run labeled corpus
+        run: npx tsx benchmark/run.ts --json > benchmark-result.json
+      - name: Enforce P/R ≥ 95%
+        run: |
+          node -e '
+            const r = require("./benchmark-result.json");
+            const { precision, recall, hit, miss, clean, polluted } = r.summary.total;
+            console.log(JSON.stringify(r.summary, null, 2));
+            const ok = precision !== null && recall !== null && precision >= 0.95 && recall >= 0.95;
+            if (!ok) {
+              console.error("benchmark gate failed: P=" + precision + " R=" + recall);
+              process.exit(1);
+            }
+            console.log("benchmark gate PASS  P=" + (precision*100).toFixed(1) + "%  R=" + (recall*100).toFixed(1) + "%  (" + (hit+miss+clean+polluted) + " cases)");
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-result
+          path: benchmark-result.json
+          retention-days: 14
