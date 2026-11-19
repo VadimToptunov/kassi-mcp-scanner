@@ -106,10 +106,10 @@ function runScanner(dir: string): Finding[] {
   }
 }
 
-// Line-accuracy wobble window: a loc that's within this many lines of the labeled line still counts
-// as a hit, so a source-map off-by-N (which is a separate product issue, not a detection failure)
-// does not turn a real detection into a false "miss" in these scores.
-const LINE_WOBBLE = 200;
+// Line-accuracy wobble window: the scanner's TS→JS line mapping is now exact (see analyze.ts
+// remapLocLines), so the window is small — it only absorbs trivial drift from a label written at
+// the statement opening while the sink is one line below, or the reverse.
+const LINE_WOBBLE = 5;
 
 function matches(c: Case, f: Finding, dir: string): boolean {
   if (f.id !== c.detector) return false;

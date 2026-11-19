@@ -78,12 +78,21 @@ function buildLineMapper(mappingsText: string): (genLine: number, genCol: number
 }
 
 /** Rewrite every node's loc line (start/end) through `map`, in place, using each endpoint's column.
- *  Columns themselves are left untouched — the scanner reports lines only. */
+ *  Columns themselves are left untouched — the scanner reports lines only.
+ *
+ *  Acorn reuses the same Position object across sibling/ancestor nodes when their start or end
+ *  coincide (e.g. the inner expression of an `ExpressionStatement` shares its `end` with the
+ *  statement itself). walk.full visits every node, so a shared Position was being remapped once
+ *  per node that referenced it, compounding into wildly off-by-N line numbers deep in big files
+ *  (godot-mcp src/index.ts: real sink line 528 → reported as 643). A WeakSet guards against the
+ *  double-remap so each Position passes through `map` exactly once. */
 function remapLocLines(ast: Node, map: (line: number, col: number) => number): void {
+  const seen = new WeakSet<object>();
   walk.full(ast as any, (node: any) => {
     if (!node.loc) return;
-    if (node.loc.start) node.loc.start.line = map(node.loc.start.line, node.loc.start.column ?? 0);
-    if (node.loc.end) node.loc.end.line = map(node.loc.end.line, node.loc.end.column ?? 0);
+    const s = node.loc.start, e = node.loc.end;
+    if (s && !seen.has(s)) { seen.add(s); s.line = map(s.line, s.column ?? 0); }
+    if (e && !seen.has(e)) { seen.add(e); e.line = map(e.line, e.column ?? 0); }
   });
 }
 

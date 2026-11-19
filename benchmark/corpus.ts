@@ -202,7 +202,7 @@ export const CORPUS: Case[] = [
     repo: "crazyrabbitLTC/mcp-code-review-server",
     sha: "ac4f28172497",              // HEAD; adjacent to CVE-2026-7628 (Repomix handler)
     path: "llm/processor.ts",
-    line: 92,
+    line: 47,
     detector: "path-traversal",
     note: "Tool input reaches filesystem path sink via reviewCodeFromRepomix→processRepomixOutput.",
   },
@@ -275,7 +275,7 @@ export const CORPUS: Case[] = [
     repo: "SabyasachiDhal/MCPGoat",
     sha: "80ceaf7ffedb",
     path: "src/challenges.ts",
-    line: 405,
+    line: 421,
     detector: "path-traversal",
     note: "Tool-provided file argument flows into fs.readFile without a traversal guard.",
   },
