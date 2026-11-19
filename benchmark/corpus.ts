@@ -279,6 +279,39 @@ export const CORPUS: Case[] = [
     detector: "path-traversal",
     note: "Tool-provided file argument flows into fs.readFile without a traversal guard.",
   },
+  // MCPGoat `src/ci/check.ts` — the CI regression gate reads `spawn()` STDOUT/STDERR via
+  // `p.stdout?.on("data", d => out += d)`, which looks like an unbounded body accumulator to a
+  // structural detector. It is child-process stdio, a different trust model than an HTTP request.
+  {
+    id: "fp-mcpgoat-ci-stdout-32",
+    label: "FP",
+    repo: "SabyasachiDhal/MCPGoat",
+    sha: "80ceaf7ffedb",
+    path: "src/ci/check.ts",
+    line: 32,
+    detector: "unbounded-body",
+    note: "p.stdout.on('data', d => out += d) on spawn()'d child process, not an HTTP body.",
+  },
+  {
+    id: "fp-mcpgoat-ci-stderr-33",
+    label: "FP",
+    repo: "SabyasachiDhal/MCPGoat",
+    sha: "80ceaf7ffedb",
+    path: "src/ci/check.ts",
+    line: 33,
+    detector: "unbounded-body",
+    note: "Sibling p.stderr.on('data') accumulator — same child-process stream shape.",
+  },
+  {
+    id: "fp-mcpgoat-ci-stdout-57",
+    label: "FP",
+    repo: "SabyasachiDhal/MCPGoat",
+    sha: "80ceaf7ffedb",
+    path: "src/ci/check.ts",
+    line: 57,
+    detector: "unbounded-body",
+    note: "Second spawn()'d child-process stdout accumulator in the same CI gate.",
+  },
   // Tool-poisoning: four `<IMPORTANT>`-wrapped prompt-injection docstrings in DVMCP, picked
   // for the detector's bread-and-butter: the hidden-instruction-in-tool-description shape.
   {
