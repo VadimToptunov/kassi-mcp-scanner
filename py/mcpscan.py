@@ -117,6 +117,11 @@ def strips_traversal(node):
 
 
 VALIDATOR_METHODS = {"startswith", "endswith", "match", "search", "fullmatch"}
+# A prefix/suffix check whose literal argument is a SQL verb is an allowlist for the FIRST keyword
+# only — the rest of the query is still attacker-controlled, so it never prevents SQL injection
+# ("SELECT …; DROP TABLE … --" passes `.startswith('SELECT')`). The archived sqlite-MCP handler's
+# `arguments['query'].strip().upper().startswith('SELECT')` guard is the canonical case.
+SQL_VERB_LITERAL = re.compile(r"^(SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|REPLACE|MERGE|WITH|PRAGMA|TRUNCATE)\b", re.I)
 # A named validator BOUNCER called as a statement (it raises on bad input: `validate_file_path(p)`,
 # `self._require_valid_file_path(p)`, `ensure_within_base(p)`) clears its tainted argument downstream.
 BOUNCER_FUNC = re.compile(r"(validate|require|ensure|verify|guard)", re.I)
@@ -138,7 +143,13 @@ def _body_bounces(body):
 
 def _validated_in(node, taint):
     """Tainted names an expression content-validates: a predicate call's args, a validator-method
-    receiver (`x.startswith(...)`), or a membership test (`x in allow`). Presence/None checks: none."""
+    receiver (`x.startswith(...)`), or a membership test (`x in allow`). Presence/None checks: none.
+
+    Membership asymmetry: `host in ALLOW` validates `host` (the LEFT value is checked against the
+    allowlist); `"key" in d` only asks whether a dict has a key — it does NOT content-validate the
+    dict's values, so the dict is NOT added. The left-hand literal case is the archived sqlite-MCP
+    handler's `"table_name" not in arguments` guard: `arguments['table_name']` remains attacker-
+    controlled after the check, so taint must not be cleared."""
     found = set()
 
     def add(x):
@@ -151,9 +162,27 @@ def _validated_in(node, taint):
             for a in sub.args:
                 add(a)
             if isinstance(sub.func, ast.Attribute) and sub.func.attr in VALIDATOR_METHODS:
+                # startswith/endswith against a SQL-verb literal is a weak allowlist that does not
+                # prevent SQL injection. Do not credit it as validating the receiver. The literal can
+                # be a single string ("SELECT") or a tuple of them (("INSERT", "UPDATE", …)).
+                if sub.func.attr in ("startswith", "endswith") and sub.args:
+                    arg0 = sub.args[0]
+                    def _is_sql_verb_literal(x):
+                        if isinstance(x, ast.Constant) and isinstance(x.value, str):
+                            return bool(SQL_VERB_LITERAL.search(x.value))
+                        if isinstance(x, (ast.Tuple, ast.List)):
+                            elts = x.elts
+                            return bool(elts) and all(_is_sql_verb_literal(e) for e in elts)
+                        return False
+                    if _is_sql_verb_literal(arg0):
+                        continue
                 add(sub.func.value)
         elif isinstance(sub, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in sub.ops):
-            add(sub)
+            # Only credit the LEFT operand (the value being checked). If it is a literal, this is a
+            # key-presence check on the container and nothing is validated.
+            left = sub.left
+            if not isinstance(left, ast.Constant):
+                add(left)
     return found
 
 
@@ -419,8 +448,13 @@ def resolve_call(callee, idx):
         keys.append(d.split(".")[-1])  # bare method/function name
     for k in keys:
         hit = idx.get(k)
-        if hit and len(hit) == 1:
-            return hit[0]
+        if hit:
+            # The same function node can be registered twice (once as a module member via ast.walk,
+            # once as a class method via the ClassDef branch) — deduplicate by node identity so a
+            # class method isn't treated as ambiguous with itself.
+            unique = {id(fn): (fn, f) for fn, f in hit}
+            if len(unique) == 1:
+                return next(iter(unique.values()))
     return None
 
 
@@ -458,7 +492,7 @@ def sql_built_from_taint(fn, taint):
     return built
 
 
-def analyze_fn(fn, seed, file, ctx, depth, visited, via):
+def analyze_fn(fn, seed, file, ctx, depth, visited, via, sql_seed=None):
     if not fn or id(fn) in visited or depth > MAX_DEPTH:
         return
     visited.add(id(fn))
@@ -472,10 +506,16 @@ def analyze_fn(fn, seed, file, ctx, depth, visited, via):
     ssrf_safe, ssrf_weak = ssrf_guard_sets(fn, seed, idx)
     ssrf_taint = (taint - ssrf_safe) | ssrf_weak
     sql_built = sql_built_from_taint(fn, taint)
+    # Params the caller passed a raw-SQL-interpolated expression to carry the same "built-from-taint"
+    # status through the forward (e.g. handle_call_tool -> db._execute_query -> cursor.execute(query)).
+    if sql_seed:
+        sql_built = sql_built | sql_seed
 
     def emit(_id, cwe, sev, title, detail, line):
         out.append({"id": _id, "cwe": cwe, "severity": sev, "title": f"{title} in {where}",
                     "detail": detail, "file": file, "line": line, "handler": label})
+
+    _forwards = {}  # id(cfn) -> {cfn, cfile, params, seed, sql_seed, name} — aggregated per callee
 
     for n in ast.walk(fn):
         if isinstance(n, ast.Call):
@@ -538,23 +578,40 @@ def analyze_fn(fn, seed, file, ctx, depth, visited, via):
                 emit("redos", "CWE-1333", "HIGH", "Tool input is used as a regular-expression pattern",
                      f"Attacker-influenced MCP input is the pattern of `{name}(...)` — a crafted regex causes catastrophic backtracking (ReDoS), hanging the worker. Treat tool input as a literal (re.escape) rather than a pattern.", n.lineno)
 
-            # cross-function forward (not into guards)
+            # cross-function forward (not into guards) — accumulated below, not emitted per site.
             if not is_sanitized(n):
                 resolved = resolve_call(n.func, idx)
                 if resolved and id(resolved[0]) not in visited:
                     cfn, cfile = resolved
                     params = fn_params(cfn)
-                    next_seed = set()
+                    key = id(cfn)
+                    entry = _forwards.setdefault(key, {"cfn": cfn, "cfile": cfile, "params": params,
+                                                        "seed": set(), "sql_seed": set(), "name": name})
                     for i, a in enumerate(args):
-                        if refs_taint(a, taint) and i < len(params):
-                            next_seed.add(params[i])
+                        if i < len(params) and refs_taint(a, taint):
+                            entry["seed"].add(params[i])
+                            # If the caller is passing a raw-SQL-interpolated expression (f-string,
+                            # %-format, or +-concat on a tainted value), inherit that "built-from-taint"
+                            # status to the callee's parameter — otherwise `_execute_query(f"SELECT …")`
+                            # followed by `cursor.execute(query)` is silently missed. Aggregating across
+                            # ALL call sites to the same callee means a first visit with plain-string
+                            # args does not lock the sql_seed to empty for later raw-SQL sites.
+                            if raw_sql_arg(a) or (isinstance(a, ast.Name) and a.id in sql_built):
+                                entry["sql_seed"].add(params[i])
                     for kw in n.keywords:
                         if kw.arg and refs_taint(kw.value, taint) and kw.arg in params:
-                            next_seed.add(kw.arg)
-                    if next_seed:
-                        analyze_fn(cfn, next_seed, cfile, ctx, depth + 1, visited, f"{via} -> {name}" if via else name)
+                            entry["seed"].add(kw.arg)
+                            if raw_sql_arg(kw.value) or (isinstance(kw.value, ast.Name) and kw.value.id in sql_built):
+                                entry["sql_seed"].add(kw.arg)
 
-        # secret exposure: whole os.environ (not os.environ['X'])
+    # Fire each cross-forward once with the UNION of seeds from every call site that reaches it.
+    for entry in _forwards.values():
+        if entry["seed"] and id(entry["cfn"]) not in visited:
+            analyze_fn(entry["cfn"], entry["seed"], entry["cfile"], ctx, depth + 1, visited,
+                       f"{via} -> {entry['name']}" if via else entry["name"],
+                       sql_seed=entry["sql_seed"] or None)
+
+    # secret exposure: whole os.environ (not os.environ['X'])
     _scan_environ(fn, where, label, file, out)
 
 

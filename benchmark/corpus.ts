@@ -279,6 +279,29 @@ export const CORPUS: Case[] = [
     detector: "path-traversal",
     note: "Tool-provided file argument flows into fs.readFile without a traversal guard.",
   },
+  // Anthropic reference sqlite MCP server (archived) — raw-SQL interpolation in the dispatch
+  // handler forwarded into `cursor.execute(query)` via `db._execute_query(...)`. No CVE assigned;
+  // documented by Trend Micro (2025-06). Scanner reports the SINK line inside `_execute_query`.
+  {
+    id: "tp-mcp-sqlite-cursor-execute-147",
+    label: "TP",
+    repo: "modelcontextprotocol/servers-archived",
+    sha: "9be4674d1ddf",
+    path: "src/sqlite/src/mcp_server_sqlite/server.py",
+    line: 147,
+    detector: "sql-injection",
+    note: "cursor.execute(query, params) — tool-arg f-string flows through db._execute_query wrapper; cross-closure forward into a method sink.",
+  },
+  {
+    id: "tp-mcp-sqlite-cursor-execute-149",
+    label: "TP",
+    repo: "modelcontextprotocol/servers-archived",
+    sha: "9be4674d1ddf",
+    path: "src/sqlite/src/mcp_server_sqlite/server.py",
+    line: 149,
+    detector: "sql-injection",
+    note: "cursor.execute(query) — twin of 147 when `params` is None; weak startswith('SELECT') prefix check is not SQLi defense.",
+  },
   // MCPGoat `src/ci/check.ts` — the CI regression gate reads `spawn()` STDOUT/STDERR via
   // `p.stdout?.on("data", d => out += d)`, which looks like an unbounded body accumulator to a
   // structural detector. It is child-process stdio, a different trust model than an HTTP request.
