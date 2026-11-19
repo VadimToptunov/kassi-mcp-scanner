@@ -44,6 +44,14 @@ const SANITIZER = new RegExp([
   // Taint must flow THROUGH `.parse`, not be cleared by it. A schema with a `.regex(/safe/)` refine
   // is still cleared downstream by the generic bouncer guard — the content check is the safe form.
   "resolveSafe", "safeResolve",
+  // Program/executable RESOLVER convention: a function whose job is to resolve the program binary
+  // from env/config (`requireExecutable(options)`, `resolveComfyCliExecutable({ workspace })`,
+  // `resolveNodeBinary`). Its return value is a path drawn from a fixed set of program names —
+  // not attacker data. Without this, `const exe = requireExecutable(opts); execFile(exe, args)`
+  // read as a shell injection on arg0 because the scanner's cross-function forward propagated
+  // taint through the resolver call (artokun/comfyui-mcp FP). Scoped to names that unambiguously
+  // signal program-path resolution so plain `requireX` / `resolveX` won't match.
+  "require\\w*(Executable|Binary)\\b", "resolve\\w*(Executable|Binary|Cli|Command)\\b",
   "ensureInside", "ensureWithin",
   "normalize\\w*(relative|path)",
   // project-local guard idioms observed in 2026-11-03 + 2026-11-16 sweeps
@@ -144,25 +152,35 @@ const VALIDATOR_METHOD = /^(startsWith|endsWith|includes|match|test|has|search|i
  *  path, not the whole `args` object; walking into a MemberExpression base and clearing `args` falsely
  *  invalidated every downstream `args.anythingElse` and missed real CVEs where a handler validates one
  *  field of its input and then uses another. Same rule for the receiver of a validator method call. */
-function contentValidatedInTest(test: Node, taint: Set<string>): Set<string> {
+function contentValidatedInTest(test: Node, taint: Set<string>, skipWeakShell = false): Set<string> {
   const validated = new Set<string>();
   const addIfTaintedIdent = (node: Node | undefined) => {
     if (node?.type === "Identifier" && taint.has(node.name)) validated.add(node.name);
   };
   walk.simple(test as any, {
     CallExpression(c: any) {
+      // A content validator whose NAME hints at command/shell allowlisting (`isCommandAllowed`,
+      // `isShellAllowed`, `canExec`, `commandIsSafe`, …) is a prefix/membership check far more often
+      // than a shell-safety check: e.g. `allowedCommands.some(a => cmd.split(" ")[0] === a)` lets
+      // `git ; rm -rf /` pass the guard but still reach `execAsync(cmd)` as a shell injection
+      // (CVE-2026-7593 / command-executor-mcp-server). For cmd/code-exec sinks we skip these
+      // "weak shell guards" and keep the value tainted; other sinks (path/SQL/SSRF) still clear.
+      if (skipWeakShell) {
+        const name = memberName(c.callee) || (c.callee?.type === "Identifier" ? c.callee.name : "");
+        if (/(?:^|\.)(?:is|can|has|check|verify|ensure|require)\w*(?:Command|Cmd|Shell|Exec|Script)\w*$|(?:^|\.)\w*(?:Command|Cmd|Shell|Exec|Script)\w*(?:IsAllowed|Allowed|Valid|Safe)$/i.test(name)) return;
+      }
       for (const a of c.arguments ?? []) addIfTaintedIdent(a); // predicate(x) / allow.has(x) / RE.test(x)
       if (c.callee?.type === "MemberExpression" && VALIDATOR_METHOD.test(c.callee.property?.name ?? "")) addIfTaintedIdent(c.callee.object); // x.startsWith(B)
     },
   });
   return validated;
 }
-function guardValidatedNames(fn: Node, taint: Set<string>): Set<string> {
+function guardValidatedNames(fn: Node, taint: Set<string>, skipWeakShell = false): Set<string> {
   const validated = new Set<string>();
   walk.simple(fn as any, {
     IfStatement(n: any) {
       if (!bounces(n.consequent)) return;
-      for (const v of contentValidatedInTest(n.test, taint)) validated.add(v);
+      for (const v of contentValidatedInTest(n.test, taint, skipWeakShell)) validated.add(v);
     },
   });
   return validated;
@@ -208,11 +226,16 @@ function propagate(fn: Node, sources: string[]): Set<string> {
   return taint;
 }
 
-function taintOf(fn: Node, sources: string[]): Set<string> {
-  const taint = propagate(fn, sources);
+function taintOf(fn: Node, sources: string[]): { taint: Set<string>; cmdTaint: Set<string> } {
+  const raw = propagate(fn, sources);
+  const taint = new Set(raw);
   // a bouncer guard that content-validates a tainted value clears it downstream (guard-by-throw)
-  for (const v of guardValidatedNames(fn, taint)) taint.delete(v);
-  return taint;
+  for (const v of guardValidatedNames(fn, raw)) taint.delete(v);
+  // cmdTaint: same, but weak-shell-named guards are NOT trusted (see contentValidatedInTest).
+  // Used only for cmd-injection and code-exec sinks; everything else still reads `taint`.
+  const cmdTaint = new Set(raw);
+  for (const v of guardValidatedNames(fn, raw, true)) cmdTaint.delete(v);
+  return { taint, cmdTaint };
 }
 
 // ---- SSRF-guard awareness (seed: mcp-sanitizer GHSA-4mfg-r38w-w8fg) --------
@@ -558,7 +581,7 @@ interface Ctx {
 function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: number, visited: Set<Node>, via: string, seedPathOnly: string[] = []): void {
   if (!fn || visited.has(fn) || depth > MAX_DEPTH) return;
   visited.add(fn);
-  const taint = taintOf(fn, seed);
+  const { taint, cmdTaint } = taintOf(fn, seed);
   // SSRF-specific taint: drop names a COMPLETE private-net guard protects, re-add names only an
   // INCOMPLETE (bypassable) guard "cleared". Other sinks keep using `taint` (generic guard-clearing).
   const { safe: ssrfSafe, weak: ssrfWeak } = ssrfGuardSets(fn, seed, ctx.idx);
@@ -570,6 +593,8 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
   for (const n of urlPathOnlyNames(fn, taint)) pathOnly.add(n);
   const where = ctx.label + (via ? ` (via ${via})` : "");
   const tainted = (node: Node | undefined) => node && !isSanitized(node) && refsTaint(node, taint);
+  // Shell/code-exec sinks don't trust weak-shell-named bouncers (e.g. `isCommandAllowed`): use cmdTaint.
+  const cmdTainted = (node: Node | undefined) => node && !isSanitized(node) && refsTaint(node, cmdTaint);
   const ssrfTainted = (node: Node | undefined) => node && !isSanitized(node) && refsTaint(node, ssrfTaint);
   const refsSet = (node: Node | undefined, set: Set<string>) => {
     if (!node) return false;
@@ -619,7 +644,7 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
           (a.properties ?? []).some((p: Node) => (p.key?.name ?? p.key?.value) === "shell" &&
             p.value?.type === "Literal" &&
             (p.value.value === true || (typeof p.value.value === "string" && p.value.value.length > 0))));
-        const hit = shellOpt ? args.some((a) => tainted(a)) : tainted(args[0]);
+        const hit = shellOpt ? args.some((a) => cmdTainted(a)) : cmdTainted(args[0]);
         if (hit)
           emit("cmd-injection", "CWE-78", "HIGH", "Tool input reaches a shell/command execution sink",
             `Attacker-influenced MCP input flows into \`${full || bare}(...)\`. A malicious tool call can inject OS commands. Use execFile with a fixed binary + array args, never a shell string.`, n.loc?.start.line);
@@ -630,7 +655,7 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
       // import (`import { runInContext } from "node:vm"; runInContext(code, ctx)` — CVE-2026-5059 /
       // aws-mcp). Match both shapes.
       const VM_SINK = /^(runInNewContext|runInContext|compileFunction)$/;
-      if ((bare === "eval" || bare === "Function" || VM_SINK.test(bare) || /(^|\.)(runInNewContext|runInContext|compileFunction)$/.test(full)) && args.some((a) => tainted(a)))
+      if ((bare === "eval" || bare === "Function" || VM_SINK.test(bare) || /(^|\.)(runInNewContext|runInContext|compileFunction)$/.test(full)) && args.some((a) => cmdTainted(a)))
         emit("code-exec", "CWE-94", "HIGH", "Tool input reaches a code-execution sink",
           `Attacker-influenced MCP input flows into \`${full || bare}(...)\` — arbitrary code execution in the server process.`, n.loc?.start.line);
 
@@ -694,7 +719,7 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
     },
     TaggedTemplateExpression(n: any) {
       const tag = n.tag?.type === "Identifier" ? n.tag.name : memberName(n.tag);
-      if ((/^\$$/.test(tag) || /(^|\.)(execa|zx|sh|\$)$/.test(tag)) && (n.quasi?.expressions ?? []).some((e: Node) => refsTaint(e, taint)))
+      if ((/^\$$/.test(tag) || /(^|\.)(execa|zx|sh|\$)$/.test(tag)) && (n.quasi?.expressions ?? []).some((e: Node) => refsTaint(e, cmdTaint)))
         emit("cmd-injection", "CWE-78", "HIGH", "Tool input reaches a shell/command execution sink",
           `Attacker-influenced MCP input is interpolated into a shell template \`${tag}\`...\`\` — a malicious tool call can inject OS commands.`, n.loc?.start.line);
     },
@@ -702,7 +727,7 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
       // `new vm.Script(code)` and `new Function(body)` (+ Generator/AsyncFunction) build executable
       // code from a string — a code-exec sink like eval().
       const newName = n.callee?.name ?? memberName(n.callee);
-      if (/(^|\.)(Script|Function|GeneratorFunction|AsyncFunction)$/.test(newName) && (n.arguments ?? []).some((a: Node) => a && refsTaint(a, taint)))
+      if (/(^|\.)(Script|Function|GeneratorFunction|AsyncFunction)$/.test(newName) && (n.arguments ?? []).some((a: Node) => a && refsTaint(a, cmdTaint)))
         emit("code-exec", "CWE-94", "HIGH", "Tool input reaches a code-execution sink",
           `Attacker-influenced MCP input flows into \`new ${newName}(...)\` — arbitrary code execution.`, n.loc?.start.line);
       // ReDoS: new RegExp(taintedPattern) — attacker controls the compiled regex.

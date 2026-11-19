@@ -247,4 +247,36 @@ export const CORPUS: Case[] = [
     detector: "path-traversal",
     note: "Tool input reaches filesystem path sink in analyze_log_file.",
   },
+  {
+    id: "tp-sf-mcp-cve-2026-26029",
+    label: "TP",
+    repo: "akutishevsky/sf-mcp-server",
+    sha: "485adcf781b6",              // parent of fix 99fba01 ("prevent command injection in query_records")
+    path: "src/index.ts",
+    line: 63,
+    detector: "cmd-injection",
+    cve: "CVE-2026-26029",
+    note: "targetOrg/query template-interpolated into `sf data query ...` shell cmd passed to exec().",
+  },
+  {
+    id: "tp-semgrep-mcp-cve-2026-7446",
+    label: "TP",
+    repo: "vetcoders/mcp-server-semgrep",
+    sha: "2a80eaebcf72",              // parent of fix 141335d ("patch CWE-78 OS command injection")
+    path: "src/index.ts",
+    line: 482,
+    detector: "cmd-injection",
+    cve: "CVE-2026-7446",
+    note: "ruleYaml / outputPath interpolated into `echo '...' > ...` shell cmd via execAsync.",
+  },
+  {
+    id: "tp-mcpgoat-read-project-file-path",
+    label: "TP",
+    repo: "SabyasachiDhal/MCPGoat",
+    sha: "80ceaf7ffedb",
+    path: "src/challenges.ts",
+    line: 405,
+    detector: "path-traversal",
+    note: "Tool-provided file argument flows into fs.readFile without a traversal guard.",
+  },
 ];
