@@ -279,6 +279,81 @@ export const CORPUS: Case[] = [
     detector: "path-traversal",
     note: "Tool-provided file argument flows into fs.readFile without a traversal guard.",
   },
+  // @modelcontextprotocol/typescript-sdk GHSA-f897-62hf-6gxq (no CVE assigned) — unbounded body +
+  // unbounded JSON-RPC batch in the HTTP transport. The SEED for both detector classes. Pinned at
+  // parent of fix 7b781ed4 (PR #2698). Affects 1.10.0–1.30.0.
+  {
+    id: "tp-mcp-ts-sdk-unbounded-body-ghsa-f897",
+    label: "TP",
+    repo: "modelcontextprotocol/typescript-sdk",
+    sha: "3924de99df83",
+    path: "packages/middleware/node/src/toNodeHandler.ts",
+    line: 211,
+    detector: "unbounded-body",
+    note: "toWebRequest() reads Node req body with no size cap before buffering; HTTP transport entrypoint.",
+  },
+  {
+    id: "tp-mcp-ts-sdk-unbounded-batch-ghsa-f897",
+    label: "TP",
+    repo: "modelcontextprotocol/typescript-sdk",
+    sha: "3924de99df83",
+    path: "packages/client/src/client/streamableHttp.ts",
+    line: 934,
+    detector: "unbounded-batch",
+    note: "JSON-RPC batch iterated in _send with no length cap; the seed finding this detector class was built from.",
+  },
+
+  // Cloudflare MCP: scanner redos fires on `env.AI_SEARCH.search({query})` tool calls — the `.search()`
+  // is a Cloudflare AI SEARCH API method, not a regex. No `new RegExp` in these files.
+  {
+    id: "fp-cloudflare-mcp-redos-stack-125",
+    label: "FP",
+    repo: "cloudflare/mcp-server-cloudflare",
+    sha: "a21972e21928",
+    path: "apps/stack-mcp/src/tools/stack.tools.ts",
+    line: 125,
+    detector: "redos",
+    note: "env.AI_SEARCH.get(lib.instanceId).search({query, ...}) — Cloudflare AI SEARCH API call, NOT a RegExp.",
+  },
+  {
+    id: "fp-cloudflare-mcp-redos-stack-131",
+    label: "FP",
+    repo: "cloudflare/mcp-server-cloudflare",
+    sha: "a21972e21928",
+    path: "apps/stack-mcp/src/tools/stack.tools.ts",
+    line: 131,
+    detector: "redos",
+    note: "Second AI_SEARCH.search() sibling in same tool; same by-design FP as line 125.",
+  },
+  {
+    id: "fp-cloudflare-mcp-redos-docs-123",
+    label: "FP",
+    repo: "cloudflare/mcp-server-cloudflare",
+    sha: "a21972e21928",
+    path: "packages/mcp-common/src/shared-tools/docs-ai-search.tools.ts",
+    line: 123,
+    detector: "redos",
+    note: "env.AI.autorag(...).aiSearch({query}) wrapper — Cloudflare AI SEARCH, not regex.",
+  },
+  // NOTE: skipped a cloudflareFetch(input, init) SSRF label at packages/mcp-common/src/user-agent.ts:38
+  // — the scanner fires because a tool-tainted URL could, in principle, flow in through the helper,
+  // but every caller in this codebase passes a literal-host template. This is a cross-forward
+  // host-prefix loss (the scanner can't see a caller's `${literal}${tainted-path}` through the
+  // helper), context-dependent, and belongs in a future SSRF-tier refinement rather than as a
+  // standalone FP label here.
+  // Supabase MCP: scanner unbounded-batch fires on `describeRequest(body)` log-format helper that
+  // walks a batch to pull { client, method, protocolVersion } for debug logs — not a dispatcher.
+  {
+    id: "fp-supabase-mcp-unbounded-batch-logfmt-51",
+    label: "FP",
+    repo: "supabase-community/supabase-mcp",
+    sha: "43fc508e1ff1",
+    path: "packages/mcp-server-supabase/src/transports/local-http-entry.ts",
+    line: 51,
+    detector: "unbounded-batch",
+    note: "describeRequest(body) iterates messages to build a one-line log description, not to dispatch; benign log formatter.",
+  },
+
   // Anthropic reference sqlite MCP server (archived) — raw-SQL interpolation in the dispatch
   // handler forwarded into `cursor.execute(query)` via `db._execute_query(...)`. No CVE assigned;
   // documented by Trend Micro (2025-06). Scanner reports the SINK line inside `_execute_query`.

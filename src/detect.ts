@@ -694,10 +694,14 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
           `Attacker-influenced MCP input is a source/path for \`${full || bare}(...)\` (recursive deep-merge / nested set). A payload with a \`__proto__\`/\`constructor\` key pollutes Object.prototype. Reject those keys, or use a null-prototype object / Map.`, n.loc?.start.line);
 
       // ReDoS (CWE-1333): attacker controls the regex PATTERN (arg0 of a pattern method / RegExp()).
+      // An ObjectExpression / ArrayExpression arg means it's an API call like
+      // `env.AI_SEARCH.search({query})` or `grid.match([x,y])` — not a regex pattern, so skip.
+      const redosArg0Shape = args[0]?.type;
+      const notRegexShape = redosArg0Shape === "ObjectExpression" || redosArg0Shape === "ArrayExpression";
       if ((bare === "RegExp" || /(^|\.)RegExp$/.test(full)) && tainted(args[0]))
         emit("redos", "CWE-1333", "HIGH", "Tool input is compiled into a regular expression",
           `Attacker-influenced MCP input is the pattern of \`${full || bare}(...)\` — a crafted pattern (catastrophic backtracking or a huge pattern) hangs the event loop (ReDoS). Validate/bound the pattern, or don't build regexes from tool input.`, n.loc?.start.line);
-      else if (REDOS_PAT_METHOD.test(prop) && tainted(args[0]))
+      else if (REDOS_PAT_METHOD.test(prop) && !notRegexShape && tainted(args[0]))
         emit("redos", "CWE-1333", "HIGH", "Tool input is used as a regular-expression pattern",
           `Attacker-influenced MCP input is the pattern passed to \`${full}(...)\` — a crafted regex causes catastrophic backtracking (ReDoS). Treat tool input as a literal (escape it) rather than a pattern.`, n.loc?.start.line);
       // ReDoS (MEDIUM): tainted INPUT tested against a statically catastrophic regex literal.

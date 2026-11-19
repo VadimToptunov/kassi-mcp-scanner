@@ -165,8 +165,14 @@ function looksLikeDispatch(scope: Node): boolean {
     CallExpression(n: any) {
       const name = (n.callee?.type === "Identifier" ? n.callee.name : memberName(n.callee)) || "";
       if (DISPATCH_FN.test(name)) hit = true;
+      // `handlers[msg.method](msg)` — the batch element's method field is USED to pick the
+      // handler, which IS dispatch. A bare `.method`/`.jsonrpc` READ (e.g. to log the method
+      // in a describeRequest helper) is not: that was the Supabase local-http-entry FP.
+      if (!n.computed && n.callee?.type === "MemberExpression") {
+        const prop = n.callee.property?.name ?? "";
+        if (RPC_MEMBER.test(prop)) hit = true;
+      }
     },
-    MemberExpression(n: any) { if (!n.computed && RPC_MEMBER.test(n.property?.name ?? "")) hit = true; },
   });
   return hit;
 }
