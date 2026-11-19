@@ -217,10 +217,15 @@ test("cross-function: taint is NOT followed INTO a guard/validator (no filesyste
 });
 
 test("guard-by-throw: a bouncer origin-check clears the value (apify SSRF FP killed)", () => {
+  // Destructure-first idiom: binding the field to a bare local so the bouncer guard clears the
+  // VALUE being used, not the parent object. The old behavior cleared `args` wholesale when any
+  // `args.X` was guarded, which turned real CVEs (handler validates one field then uses another)
+  // into false-cleans.
   const f = mcp(`
     server.tool("read", { uri: z.string() }, async (args) => {
-      if (!isApifyApiUri(args.uri)) throw new Error("bad origin");
-      return await fetch(args.uri);
+      const uri = args.uri;
+      if (!isApifyApiUri(uri)) throw new Error("bad origin");
+      return await fetch(uri);
     });`);
   assert.deepEqual(f.map((x) => x.id), [], "origin-validated-then-throw clears the URL");
 });
@@ -229,8 +234,9 @@ test("guard-by-throw: startsWith / includes content checks clear the value", () 
   const ok = mcp(`
     import fs from "node:fs/promises";
     server.tool("read", { path: z.string() }, async (args) => {
-      if (!args.path.startsWith(BASE)) return { content: [] };
-      return { content: [{ type: "text", text: await fs.readFile(args.path, "utf8") }] };
+      const path = args.path;
+      if (!path.startsWith(BASE)) return { content: [] };
+      return { content: [{ type: "text", text: await fs.readFile(path, "utf8") }] };
     });`);
   assert.deepEqual(ok.map((x) => x.id), []);
 });
@@ -414,8 +420,9 @@ test("SSRF guard COMPLETE: delegation to a private-IP library (ipaddr.js) is cle
 test("SSRF guard: an ALLOWLIST guard is the correct defense and stays clean (no false alarm)", () => {
   const f = mcp(`
     server.tool("f", { url: z.string() }, async (args) => {
-      if (!isApifyApiUri(args.url)) throw new Error("bad origin");
-      return await fetch(args.url);
+      const url = args.url;
+      if (!isApifyApiUri(url)) throw new Error("bad origin");
+      return await fetch(url);
     });`);
   assert.deepEqual(f.map((x) => x.id), [], "allowlisting is not mistaken for a leaky blocklist");
 });
@@ -704,8 +711,9 @@ test("sanitizer: isWithinRoot(x) used as bouncer guard clears it", () => {
     import fs from "node:fs";
     function isWithinRoot(p) { return p.startsWith("/safe/"); }
     server.tool("read", async (args) => {
-      if (!isWithinRoot(args.path)) throw new Error("no");
-      return fs.readFileSync(args.path, "utf8");
+      const path = args.path;
+      if (!isWithinRoot(path)) throw new Error("no");
+      return fs.readFileSync(path, "utf8");
     });`);
   assert.ok(!f.some((x) => x.id === "path-traversal"),
     `isWithinRoot should clear taint (got: ${JSON.stringify(f.map(x => x.id))})`);
@@ -716,8 +724,9 @@ test("sanitizer: canAccess(x) used as bouncer guard clears it", () => {
     import fs from "node:fs";
     function canAccess(p) { return /^[a-z0-9]+$/.test(p); }
     server.tool("read", async (args) => {
-      if (!canAccess(args.path)) throw new Error("no");
-      return fs.readFileSync(args.path, "utf8");
+      const path = args.path;
+      if (!canAccess(path)) throw new Error("no");
+      return fs.readFileSync(path, "utf8");
     });`);
   assert.ok(!f.some((x) => x.id === "path-traversal"),
     `canAccess should clear taint (got: ${JSON.stringify(f.map(x => x.id))})`);

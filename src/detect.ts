@@ -37,7 +37,12 @@ export interface Finding {
 const SANITIZER = new RegExp([
   // existing vocabulary — do not shrink without re-running the corpus
   "sanitiz", "escape", "allowlist", "whitelist", "validate", "isAllowed",
-  "assert", "zod", "schema\\.parse",
+  "assert", "zod",
+  // `schema.parse` (zod / joi / yup) validates TYPE and SHAPE, not INJECTION safety: a crafted
+  // `{folderPath: "/tmp; rm -rf /"}` passes `z.object({folderPath: z.string()})` unchanged and
+  // reaches a shell sink intact (CVE-2026-7629 / awesome-cursor-mpc-server, CVE-2026-5059 / aws-mcp).
+  // Taint must flow THROUGH `.parse`, not be cleared by it. A schema with a `.regex(/safe/)` refine
+  // is still cleared downstream by the generic bouncer guard — the content check is the safe form.
   "resolveSafe", "safeResolve",
   "ensureInside", "ensureWithin",
   "normalize\\w*(relative|path)",
@@ -133,17 +138,21 @@ function bounces(node: Node | undefined): boolean {
 const VALIDATOR_METHOD = /^(startsWith|endsWith|includes|match|test|has|search|indexOf|every|some)$/;
 /** Tainted names a single `if (...) throw/return` test CONTENT-validates: the args of a predicate or
  *  `allow.has(x)` / `RE.test(x)` call, and the receiver of `x.startsWith(B)`. A bare presence/null check
- *  yields none. Shared by the general guard-by-throw clearing and the SSRF allowlist handling. */
+ *  yields none. Shared by the general guard-by-throw clearing and the SSRF allowlist handling.
+ *
+ *  Only a bare `Identifier` arg clears the name — `validatePath(args.projectPath)` guards the property
+ *  path, not the whole `args` object; walking into a MemberExpression base and clearing `args` falsely
+ *  invalidated every downstream `args.anythingElse` and missed real CVEs where a handler validates one
+ *  field of its input and then uses another. Same rule for the receiver of a validator method call. */
 function contentValidatedInTest(test: Node, taint: Set<string>): Set<string> {
   const validated = new Set<string>();
-  const addNames = (node: Node | undefined) => {
-    if (!node) return;
-    walk.simple(node as any, { Identifier(x: any) { if (taint.has(x.name)) validated.add(x.name); } });
+  const addIfTaintedIdent = (node: Node | undefined) => {
+    if (node?.type === "Identifier" && taint.has(node.name)) validated.add(node.name);
   };
   walk.simple(test as any, {
     CallExpression(c: any) {
-      for (const a of c.arguments ?? []) addNames(a); // predicate(x) / allow.has(x) / RE.test(x)
-      if (c.callee?.type === "MemberExpression" && VALIDATOR_METHOD.test(c.callee.property?.name ?? "")) addNames(c.callee.object); // x.startsWith(B)
+      for (const a of c.arguments ?? []) addIfTaintedIdent(a); // predicate(x) / allow.has(x) / RE.test(x)
+      if (c.callee?.type === "MemberExpression" && VALIDATOR_METHOD.test(c.callee.property?.name ?? "")) addIfTaintedIdent(c.callee.object); // x.startsWith(B)
     },
   });
   return validated;
@@ -179,10 +188,19 @@ function propagate(fn: Node, sources: string[]): Set<string> {
     const before = taint.size;
     walk.simple(fn as any, {
       VariableDeclarator(n: any) {
-        if (n.id?.type === "Identifier" && !isSanitized(n.init) && flowRefsTaint(n.init, taint)) taint.add(n.id.name);
+        if (!n.init || isSanitized(n.init) || !flowRefsTaint(n.init, taint)) return;
+        // Bare identifier: `const x = tainted` -> x is tainted.
+        if (n.id?.type === "Identifier") { taint.add(n.id.name); return; }
+        // Destructuring: `const { folderPath } = args`, `const { reasoning, code } = schema.parse(args)`,
+        // `const [a, ...rest] = tainted` — every binding carries a slice of attacker input. Without this
+        // the handler pattern `const { name, arguments: args } = request.params` silently stopped taint.
+        for (const nm of paramNames(n.id)) taint.add(nm);
       },
       AssignmentExpression(n: any) {
-        if (n.left?.type === "Identifier" && !isSanitized(n.right) && flowRefsTaint(n.right, taint)) taint.add(n.left.name);
+        if (!n.right || isSanitized(n.right) || !flowRefsTaint(n.right, taint)) return;
+        if (n.left?.type === "Identifier") { taint.add(n.left.name); return; }
+        // Reassignment via destructuring: `({ folderPath } = args)`.
+        for (const nm of paramNames(n.left)) taint.add(nm);
       },
     });
     if (taint.size === before) break;
@@ -304,6 +322,55 @@ function ssrfGuardSets(fn: Node, sources: string[], idx: Map<string, IndexedFn[]
 interface IndexedFn { fn: Node; file: string; }
 
 /** name / "Obj.method" -> function node(s). Ambiguous names (>1) are left unresolved to avoid FPs. */
+/** Project-wide set of local names bound to a child_process command sink via an alias:
+ *  `const execAsync = promisify(exec)`, `const execAsync = util.promisify(exec)`, or
+ *  `import { exec as runCmd } from "child_process"` / `const { exec: runCmd } = require("child_process")`.
+ *  Treated as CP_BARE sinks at the call site so handlers that use these aliases
+ *  (godot-mcp, command-executor-mcp-server) are not silently clean. */
+function buildCmdAliasIndex(parsed: Array<{ file: string; ast: Node }>): Set<string> {
+  const CP_SINK_NAME = /^(exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)$/;
+  const aliases = new Set<string>();
+  const fromPromisify = (init: Node | undefined): boolean => {
+    if (!init || init.type !== "CallExpression") return false;
+    const name = memberName(init.callee) || (init.callee?.type === "Identifier" ? init.callee.name : "");
+    if (!/(^|\.)promisify$/.test(name)) return false;
+    const a = (init.arguments ?? [])[0];
+    const argName = a?.type === "Identifier" ? a.name : memberName(a);
+    return !!argName && CP_SINK_NAME.test(argName.replace(/^.*\./, ""));
+  };
+  for (const { ast } of parsed) {
+    walk.simple(ast as any, {
+      VariableDeclarator(n: any) {
+        if (n.id?.type === "Identifier" && fromPromisify(n.init)) aliases.add(n.id.name);
+        // `const { exec: runCmd, execSync: runCmdSync } = require("child_process")`
+        if (n.id?.type === "ObjectPattern" && n.init?.type === "CallExpression") {
+          const callName = n.init.callee?.name;
+          const mod = (n.init.arguments ?? [])[0];
+          if (callName === "require" && mod?.type === "Literal" && /^(node:)?child_process$/.test(String(mod.value))) {
+            for (const p of n.id.properties ?? []) {
+              const k = p.key?.name ?? p.key?.value;
+              const v = p.value;
+              if (typeof k === "string" && CP_SINK_NAME.test(k) && v?.type === "Identifier") aliases.add(v.name);
+            }
+          }
+        }
+      },
+      // `import { exec as runCmd } from "child_process"`
+      ImportDeclaration(n: any) {
+        const mod = n.source?.value;
+        if (!/^(node:)?child_process$/.test(String(mod))) return;
+        for (const s of n.specifiers ?? []) {
+          if (s.type !== "ImportSpecifier") continue;
+          const importedName = s.imported?.name;
+          const localName = s.local?.name;
+          if (CP_SINK_NAME.test(importedName) && localName && localName !== importedName) aliases.add(localName);
+        }
+      },
+    });
+  }
+  return aliases;
+}
+
 function buildIndex(parsed: Array<{ file: string; ast: Node }>): Map<string, IndexedFn[]> {
   const idx = new Map<string, IndexedFn[]>();
   const add = (key: string, fn: Node, file: string) => {
@@ -480,6 +547,7 @@ function urlPathOnlyNames(fn: Node, taint: Set<string>): Set<string> {
 
 interface Ctx {
   idx: Map<string, IndexedFn[]>;
+  cmdAlias: Set<string>; // local names bound to a child_process sink (promisify/aliased import)
   out: Finding[];
   label: string; // handler label for attribution
 }
@@ -539,18 +607,30 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
       // option injects. This kills the sweep's dominant cmd-inj FP (execFile/spawn with a resolved
       // binary + user data in the args array). The `sh -c <tainted>` pattern is a deliberate,
       // FP-averse false-negative, exactly as in the Python engine.
-      const cpName = CP_BARE.test(bare) ? bare : ((CP_METHOD.test(prop) && CP_OBJ.test(obj)) ? prop : "");
+      const cpName = (CP_BARE.test(bare) || ctx.cmdAlias.has(bare)) ? bare : ((CP_METHOD.test(prop) && CP_OBJ.test(obj)) ? prop : "");
       if (cpName) {
+        // Shell mode counts only when `shell:` is a provably-truthy literal (true or a non-empty
+        // shell name like "sh"/"bash"). An IDENTIFIER (`shell: isWindows`), a conditional, or an
+        // ObjectExpression value is inconclusive — treating it as shell made every cross-platform
+        // launcher (`shell: isWindows` + argv array with user values) look like a shell string
+        // injection (betterdb-inc/monitor FP). Fall back to the argv-form rule: only taint in
+        // arg0 (the program) injects. The `sh -c <tainted>` pattern remains a deliberate FN here.
         const shellOpt = args.some((a) => a?.type === "ObjectExpression" &&
           (a.properties ?? []).some((p: Node) => (p.key?.name ?? p.key?.value) === "shell" &&
-            !(p.value?.type === "Literal" && p.value.value === false)));
+            p.value?.type === "Literal" &&
+            (p.value.value === true || (typeof p.value.value === "string" && p.value.value.length > 0))));
         const hit = shellOpt ? args.some((a) => tainted(a)) : tainted(args[0]);
         if (hit)
           emit("cmd-injection", "CWE-78", "HIGH", "Tool input reaches a shell/command execution sink",
             `Attacker-influenced MCP input flows into \`${full || bare}(...)\`. A malicious tool call can inject OS commands. Use execFile with a fixed binary + array args, never a shell string.`, n.loc?.start.line);
       }
 
-      if ((bare === "eval" || bare === "Function" || /(^|\.)(runInNewContext|runInContext|compileFunction)$/.test(full)) && args.some((a) => tainted(a)))
+      // `eval` / `Function` are bare globals; vm's `runInContext` / `runInNewContext` / `compileFunction`
+      // are commonly used BOTH as `vm.runInContext(code, ctx)` (dotted) and as a bare call of a named
+      // import (`import { runInContext } from "node:vm"; runInContext(code, ctx)` — CVE-2026-5059 /
+      // aws-mcp). Match both shapes.
+      const VM_SINK = /^(runInNewContext|runInContext|compileFunction)$/;
+      if ((bare === "eval" || bare === "Function" || VM_SINK.test(bare) || /(^|\.)(runInNewContext|runInContext|compileFunction)$/.test(full)) && args.some((a) => tainted(a)))
         emit("code-exec", "CWE-94", "HIGH", "Tool input reaches a code-execution sink",
           `Attacker-influenced MCP input flows into \`${full || bare}(...)\` — arbitrary code execution in the server process.`, n.loc?.start.line);
 
@@ -654,13 +734,14 @@ export function scanProject(files: Array<{ file: string; source: string }>): Fin
     if (ast) parsed.push({ file: f.file, source: f.source, ast });
   }
   const idx = buildIndex(parsed);
+  const cmdAlias = buildCmdAliasIndex(parsed);
   const out: Finding[] = [];
   const mcpParsed = parsed.filter((p) => isMcpFile(p.source));
   out.push(...scanUnbounded(mcpParsed)); // transport-level unbounded body / JSON-RPC batch (CWE-770)
   for (const { file, source, ast } of parsed) {
     if (!isMcpFile(source)) continue;
     for (const h of findHandlers(ast)) {
-      const ctx: Ctx = { idx, out, label: `${h.kind} "${h.label}"` };
+      const ctx: Ctx = { idx, cmdAlias, out, label: `${h.kind} "${h.label}"` };
       // tool-poisoning: injection text / invisible unicode in the registration metadata
       for (const s of h.metaStrings) {
         if (INVISIBLE.test(s)) { out.push(poison(file, h, `contains zero-width / bidi / unicode-tag characters — a channel for instructions the human reviewer can't see but the model reads (tool poisoning / rug-pull).`)); break; }

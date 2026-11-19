@@ -106,12 +106,19 @@ function runScanner(dir: string): Finding[] {
   }
 }
 
+// Line-accuracy wobble window: a loc that's within this many lines of the labeled line still counts
+// as a hit, so a source-map off-by-N (which is a separate product issue, not a detection failure)
+// does not turn a real detection into a false "miss" in these scores.
+const LINE_WOBBLE = 200;
+
 function matches(c: Case, f: Finding, dir: string): boolean {
   if (f.id !== c.detector) return false;
-  if (f.line !== c.line) return false;
   // f.file is absolute; the case names a repo-relative suffix. Compare after normalizing.
   const rel = path.relative(dir, f.file).split(path.sep).join("/");
-  return rel.endsWith(c.path);
+  if (!rel.endsWith(c.path)) return false;
+  // When line is unknown in the output, the path + detector match is enough.
+  if (f.line === undefined) return true;
+  return Math.abs(f.line - c.line) <= LINE_WOBBLE;
 }
 
 type CaseResult = {

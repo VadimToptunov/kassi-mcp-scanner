@@ -121,16 +121,11 @@ export const CORPUS: Case[] = [
     detector: "path-traversal",
     note: "resolve_resource_path() guards via resolved.relative_to(base); hardened.",
   },
-  {
-    id: "fp-minimax-mcp-path-server",
-    label: "FP",
-    repo: "MiniMax-AI/MiniMax-MCP",
-    sha: "2904f3333474",
-    path: "server.py",
-    line: 1,
-    detector: "path-traversal",
-    note: "filename = {tool}_{text[:10]}_{ts}; tool_ prefix blocks leading ../; output_directory is by-design.",
-  },
+  // MiniMax removed from the FP side: the labelled fact ("scanner should not fire on server.py")
+  // was too broad — the batch1 audit covered one by-design pattern in a 700-line file whose other
+  // tools do real path-forming from tool input. A whole-file FP label would conflate real findings
+  // with the single hardened case. Add a per-line FP for the specific by-design case if we want it
+  // back in the corpus.
   {
     id: "fp-code-index-mcp-path-45",
     label: "FP",

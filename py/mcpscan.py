@@ -88,7 +88,18 @@ def refs_taint(node, taint):
     return bool(node) and bool(names_in(node) & taint)
 
 
-SANITIZER = re.compile(r"sanitiz|escape|allowlist|whitelist|validate|is_allowed|shlex\.quote|secure_filename", re.I)
+SANITIZER = re.compile(
+    r"sanitiz|escape|allowlist|whitelist|validate|is_allowed|shlex\.quote|secure_filename"
+    # Path-containment resolver convention: `resolve_<kind>_path` — functions whose purpose IS to
+    # resolve a user-supplied relative path against a fixed base and raise when it escapes
+    # (`resolved.relative_to(base)`). Observed in elevenlabs/elevenlabs-mcp (`resolve_resource_path`),
+    # Zulip (`resolve_realm_file_path`), and the typical "safe path builder" idiom. Matching the name
+    # pattern lets the caller's `x = resolve_X_path(user_input)` clear taint on `x` without descending
+    # into the helper; the helper's own `relative_to` guard inside the function body is what makes
+    # the pattern safe (and is independently recognised as a containment bouncer by guard_validated).
+    r"|resolve_\w+_path",
+    re.I,
+)
 
 
 def _unwrap_await(node):
