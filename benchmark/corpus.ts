@@ -279,4 +279,29 @@ export const CORPUS: Case[] = [
     detector: "path-traversal",
     note: "Tool-provided file argument flows into fs.readFile without a traversal guard.",
   },
+  // CKAN MCP server — pre-fix 3fbc431d (parent of SPARQL hardening / safe-http landing). The
+  // raw-axios path at utils/http.ts and the fetch path at utils/safe-http.ts both see a tool-
+  // controlled URL reach an outbound request before the project's own safe-URL guard was wired
+  // through. Related to the CKAN MCP Server 0.4.x hardening sweep referenced in the ckan-mcp
+  // CVE-class (CVE-2026-33060 and siblings).
+  {
+    id: "tp-ckan-mcp-ssrf-http-370",
+    label: "TP",
+    repo: "ondata/ckan-mcp-server",
+    sha: "3fbc431dd7e2",
+    path: "src/utils/http.ts",
+    line: 370,
+    detector: "ssrf",
+    note: "Tool-controlled url forwarded into axios.post(url, ...) with no destination allowlist.",
+  },
+  {
+    id: "tp-ckan-mcp-ssrf-safehttp-663",
+    label: "TP",
+    repo: "ondata/ckan-mcp-server",
+    sha: "3fbc431dd7e2",
+    path: "src/utils/safe-http.ts",
+    line: 663,
+    detector: "ssrf",
+    note: "Tool-controlled url reaches fetch(current, ...) in the redirect loop before the dispatcher-gated form of the helper was landed.",
+  },
 ];

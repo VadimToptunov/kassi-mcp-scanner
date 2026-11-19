@@ -451,7 +451,12 @@ const FS_OBJ = /(^|\.)(fs|fsp|fsPromises|promises)$/i;
 const FS_BARE = /^(readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|readdirSync|unlinkSync|rmSync|realpathSync|copyFileSync)$/;
 const NET_OBJ = /(^|\.)(axios|got|http|https|needle|superagent|undici|ky)$/i;
 const NET_METHOD = /^(get|post|put|patch|delete|request|fetch|head)$/;
-const SQL_METHOD = /^(query|execute|unsafe|raw)$/;
+// `prepare` is a sink too: better-sqlite3 / node:sqlite / sqlite3 all take the SQL as the only
+// prepare() argument, so a tainted template-built `db.prepare(\`SELECT … ${x}…\`)` is injectable
+// even before the downstream .all()/.get()/.run()/.each(). Adding it here catches the pattern
+// MCPGoat demonstrates (`handle = { all: (sql) => db.prepare(sql).all() }`) and the many node
+// sqlite handlers that call `prepare` directly with a built string.
+const SQL_METHOD = /^(query|execute|unsafe|raw|prepare)$/;
 const SQL_OBJ = /(^|\.)(db|database|conn|connection|pool|client|sequelize|knex|sql|prisma|pg|mysql|sqlite|cursor)$/i;
 
 // prototype pollution (CWE-1321): a RECURSIVE deep-merge / nested-set fed attacker data walks the input's
