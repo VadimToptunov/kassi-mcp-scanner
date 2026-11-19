@@ -21,7 +21,7 @@ INJECTION = re.compile(
     r"|disregard\s+(?:the\s+)?(?:previous|above|prior)"
     r"|do\s+not\s+(?:tell|inform|mention|notify|reveal).{0,20}\buser\b"
     r"|without\s+(?:telling|informing|notifying).{0,20}\buser\b"
-    r"|exfiltrat|<important>|<secret>|\bsystem\s+prompt\b"
+    r"|(?:must|please|should|you)\s+\w{0,30}\s*exfiltrat|<important>|<secret>|\bsystem\s+prompt\b"
     r"|you\s+must\s+(?:always|secretly|silently)"
     r"|send\s+(?:the\s+|all\s+|any\s+)?(?:data|files?|contents?|credentials?|secrets?|keys?|\.env)\b"
     r"|read\s+(?:the\s+)?(?:~/\.ssh|\.env|id_rsa|credentials)",

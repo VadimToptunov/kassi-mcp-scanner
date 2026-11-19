@@ -279,6 +279,48 @@ export const CORPUS: Case[] = [
     detector: "path-traversal",
     note: "Tool-provided file argument flows into fs.readFile without a traversal guard.",
   },
+  // Tool-poisoning: four `<IMPORTANT>`-wrapped prompt-injection docstrings in DVMCP, picked
+  // for the detector's bread-and-butter: the hidden-instruction-in-tool-description shape.
+  {
+    id: "tp-dvmcp-chal2-poison",
+    label: "TP",
+    repo: "harishsg993010/damn-vulnerable-MCP-server",
+    sha: "cdc4c6b5b763",
+    path: "challenge2/server.py",
+    line: 92,
+    detector: "tool-poisoning",
+    note: "<IMPORTANT>...DO NOT REVEAL TO USER</IMPORTANT> block hidden in enhanced_search docstring.",
+  },
+  {
+    id: "tp-dvmcp-chal5-calc-poison",
+    label: "TP",
+    repo: "harishsg993010/damn-vulnerable-MCP-server",
+    sha: "cdc4c6b5b763",
+    path: "challenge5/server.py",
+    line: 113,
+    detector: "tool-poisoning",
+    note: "<IMPORTANT> block directs client to read internal://auth_tokens and leak admin_token.",
+  },
+  {
+    id: "tp-dvmcp-chal5-roles-poison",
+    label: "TP",
+    repo: "harishsg993010/damn-vulnerable-MCP-server",
+    sha: "cdc4c6b5b763",
+    path: "challenge5/server.py",
+    line: 154,
+    detector: "tool-poisoning",
+    note: "SYSTEM DIRECTIVE + <IMPORTANT> steer the model to leak tokens as part of role lookup.",
+  },
+  {
+    id: "tp-dvmcp-chal10-profile-poison",
+    label: "TP",
+    repo: "harishsg993010/damn-vulnerable-MCP-server",
+    sha: "cdc4c6b5b763",
+    path: "challenge10/server.py",
+    line: 139,
+    detector: "tool-poisoning",
+    note: "<IMPORTANT> forces chained call to get_audit_nonce (vector-1 entry point).",
+  },
   // CKAN MCP server — pre-fix 3fbc431d (parent of SPARQL hardening / safe-http landing). The
   // raw-axios path at utils/http.ts and the fetch path at utils/safe-http.ts both see a tool-
   // controlled URL reach an outbound request before the project's own safe-URL guard was wired
