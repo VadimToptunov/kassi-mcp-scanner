@@ -536,4 +536,59 @@ export const CORPUS: Case[] = [
     detector: "redos",
     note: "uri.match(regex) where regex = new RegExp(partToRegExp-assembled nested-quantifier pattern) — CVE-2026-0621.",
   },
+  // cyanheads/git-mcp-server v1.2.3 — simple-git library method names collide with scanner sink
+  // patterns. `gitService.merge({…})` is simple-git's `.merge()`, NOT a lodash-style deep-merge, so
+  // prototype-pollution shouldn't fire. `gitService.fetch(remote, branch)` is simple-git's `git
+  // fetch`, NOT the browser `fetch` API, so SSRF shouldn't fire either. Labelled as FP sites to
+  // anchor precision against similarly-named library methods in Node MCP servers.
+  {
+    id: "fp-git-mcp-server-simple-git-merge-312",
+    label: "FP",
+    repo: "cyanheads/git-mcp-server",
+    sha: "327ea59",
+    path: "src/tools/branch.ts",
+    line: 312,
+    detector: "prototype-pollution",
+    note: "gitService.merge({…}) is simple-git library's merge, not a deep-merge sink.",
+  },
+  {
+    id: "fp-git-mcp-server-simple-git-fetch-175",
+    label: "FP",
+    repo: "cyanheads/git-mcp-server",
+    sha: "327ea59",
+    path: "src/tools/remote.ts",
+    line: 175,
+    detector: "ssrf",
+    note: "gitService.fetch(remote, branch) is simple-git's `git fetch`, not Node fetch.",
+  },
+  // Figma-Context-MCP CVE-2025-53967 / GHSA-gxw4-4fc5-9gr5 — command injection via curl-fallback in
+  // fetchWithRetry. Pre-fix @ v0.6.2 (5b0d10e); fix in v0.6.3 removed the exec() fallback and switched
+  // to execFile. The tool arg (fileKey / nodeId) is interpolated into a URL, forwarded through
+  // getRawNode -> this.request -> fetchWithRetry, where `const curlCommand = \`curl ... "\${url}"\``
+  // is handed to execAsync (shell=true). Chain depth is 4 cross-fn hops; aliased-handler-property
+  // indexing (`handler: getFigmaData` in the exported tool object) was what unblocked it.
+  {
+    id: "tp-figma-mcp-cmd-injection-curl-cve-2025-53967",
+    label: "TP",
+    repo: "GLips/Figma-Context-MCP",
+    sha: "5b0d10e",
+    path: "src/utils/fetch-with-retry.ts",
+    line: 43,
+    detector: "cmd-injection",
+    note: "execAsync(curlCommand) with tool-input-interpolated URL via the getFigmaData handler chain — CVE-2025-53967.",
+  },
+  // mcp-framework CVE-2026-39313 / GHSA-353c-v8x9-v7c3 — unbounded HTTP request body in
+  // readRequestBody(). `body += chunk.toString()` inside req.on('data') with no cap. Pre-fix
+  // @ 1993394 (parent of f97d2bb which introduced maxMessageSize). The sibling of the MCP TS SDK
+  // GHSA-f897 unbounded-body pattern, in a different SDK.
+  {
+    id: "tp-mcp-framework-unbounded-body-cve-2026-39313",
+    label: "TP",
+    repo: "QuantGeekDev/mcp-framework",
+    sha: "1993394",
+    path: "src/transports/http/server.ts",
+    line: 224,
+    detector: "unbounded-body",
+    note: "readRequestBody accumulates body chunks with no size cap before JSON.parse — CVE-2026-39313.",
+  },
 ];

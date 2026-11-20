@@ -431,10 +431,20 @@ function buildIndex(parsed: Array<{ file: string; ast: Node }>): Map<string, Ind
     idx.set(key, list);
   };
   const isFn = (n: Node | undefined) => n && (n.type === "ArrowFunctionExpression" || n.type === "FunctionExpression");
+  // Object properties bound to a bare Identifier (`{ handler: getFigmaData }`) are indexed as
+  // aliases to resolve later — the referenced function might be defined later in the same file,
+  // so we resolve these in a second pass after all top-level fns are in the index.
+  const aliasBindings: Array<{ key: string; target: string; file: string }> = [];
   const indexObjectExpr = (name: string, obj: any, file: string) => {
     for (const p of obj.properties ?? []) {
       const k = p.key?.name ?? p.key?.value;
-      if (typeof k === "string" && isFn(p.value)) add(`${name}.${k}`, p.value, file);
+      if (typeof k !== "string") continue;
+      if (isFn(p.value)) add(`${name}.${k}`, p.value, file);
+      // `handler: funcName` — the tool-object pattern used by figma-mcp/Figma-Context-MCP,
+      // where the registration site passes `tool.handler` into `server.tool(..., tool.handler)`
+      // and the function body lives elsewhere. Without this the forward from the handler
+      // arrow dies at `getFigmaDataTool.handler(args, ...)` and the real sink is never reached.
+      else if (p.value?.type === "Identifier") aliasBindings.push({ key: `${name}.${k}`, target: p.value.name, file });
     }
   };
   for (const { file, ast } of parsed) {
@@ -458,6 +468,16 @@ function buildIndex(parsed: Array<{ file: string; ast: Node }>): Map<string, Ind
         if (n.key?.name && isFn(n.value)) add(n.key.name, n.value, file);
       },
     });
+  }
+  // Second pass: resolve `handler: fnName` aliases against the now-complete function index.
+  for (const { key, target, file } of aliasBindings) {
+    const hit = idx.get(target);
+    // Only unambiguous resolutions get aliased — mirrors resolveCall's unique-only rule.
+    if (hit && hit.length === 1) {
+      const existing = idx.get(key) ?? [];
+      existing.push(hit[0]);
+      idx.set(key, existing);
+    }
   }
   return idx;
 }
@@ -727,7 +747,10 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
         emit("path-traversal", "CWE-22", "HIGH", "Tool input reaches a filesystem path sink",
           `Attacker-influenced MCP input is used as the path in \`${full}(...)\` with no traversal guard — a crafted \`../\` reads/writes arbitrary files. Resolve against a fixed root and reject paths that escape it.`, n.loc?.start.line);
 
-      const isNet = bare === "fetch" || bare === "axios" || (NET_METHOD.test(prop) && NET_OBJ.test(obj)) || /(^|\.)fetch$/.test(full);
+      // `.fetch(remote, branch)` on a git-service receiver is simple-git's `git fetch`, not a
+      // network fetch — don't flag SSRF. Mirrors the git-merge filter above.
+      const gitFetchReceiver = prop === "fetch" && /(^|\.)(gitService|simpleGit|git|repo|repository|scm|nodegit|isomorphicGit)$/i.test(obj);
+      const isNet = (bare === "fetch" || bare === "axios" || (NET_METHOD.test(prop) && NET_OBJ.test(obj)) || /(^|\.)fetch$/.test(full)) && !gitFetchReceiver;
       if (isNet && args[0]) {
         const cls = urlClass(args[0]);
         // a URL reachable only because an INCOMPLETE private-network guard "cleared" it = live bypass
@@ -752,8 +775,13 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
           `Attacker-influenced MCP input is concatenated/templated into \`${full}(...)\` instead of a parameterized query — SQL injection. Use bound parameters.`, n.loc?.start.line);
 
       // prototype pollution (CWE-1321): attacker data into a recursive deep-merge / nested-set.
+      // `.merge(...)` on a VCS-service-shaped receiver (simple-git / nodegit / isomorphic-git /
+      // GitService) is the git library's merge, NOT a recursive object merge — skip prototype
+      // pollution. Same shape: a bare `merge`-named method called on an object whose dotted path
+      // names a git/scm service. This filter lets git-mcp-server style code through cleanly.
+      const gitServiceReceiver = /(^|\.)(gitService|simpleGit|git|repo|repository|scm|nodegit|isomorphicGit)$/i.test(obj);
       if ((MERGE_SINK.test(prop) || MERGE_SINK.test(bare) || (/^set$/.test(prop) && /(^|\.)(_|lodash)$/.test(obj)))
-          && !protoGuarded && args.some((a) => tainted(a)))
+          && !gitServiceReceiver && !protoGuarded && args.some((a) => tainted(a)))
         emit("prototype-pollution", "CWE-1321", "HIGH", "Tool input flows into a recursive merge/set",
           `Attacker-influenced MCP input is a source/path for \`${full || bare}(...)\` (recursive deep-merge / nested set). A payload with a \`__proto__\`/\`constructor\` key pollutes Object.prototype. Reject those keys, or use a null-prototype object / Map.`, n.loc?.start.line);
 
