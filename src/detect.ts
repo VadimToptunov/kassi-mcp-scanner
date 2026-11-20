@@ -721,7 +721,13 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
           `Attacker-influenced MCP input is the URL of \`${full || bare}(...)\` — SSRF: the attacker picks the destination (internal metadata endpoints, localhost services). Allowlist hosts.`, n.loc?.start.line);
         else if (cls === "path") emit("ssrf", "CWE-918", "MEDIUM", "Tool input is a path/query on a fixed-host URL",
           `Attacker-influenced MCP input is interpolated into the PATH/query of \`${full || bare}(...)\`, but the host is fixed (a literal or base-URL prefix precedes it) — not host-controlled SSRF. Still worth a path-traversal/parameter-tampering check; confirm the base host and that \`../\` can't redirect it.`, n.loc?.start.line);
-        else if (args.slice(1).some((a) => tainted(a))) emit("ssrf", "CWE-918", "MEDIUM", "Tool input is sent in an outbound request body",
+        // Body-tainted SSRF fires only when the URL itself carries tool taint. A fully untainted
+        // destination (literal, or an env/base-URL prefix the attacker can't influence) sends
+        // attacker-provided data to a fixed endpoint — a trust-model concern, not a scanner-level
+        // SSRF vector. Suppresses the cloudflare-blog `cloudflareFetch(\`${searchBase}/search\`,
+        // { body: JSON.stringify({ query }) })` FP without dropping real body-egress on tainted
+        // or path-tainted URLs.
+        else if (args.slice(1).some((a) => tainted(a)) && tainted(args[0])) emit("ssrf", "CWE-918", "MEDIUM", "Tool input is sent in an outbound request body",
           `Attacker-influenced MCP input is in the body/options of \`${full || bare}(...)\` (data egress, not URL control). Confirm the destination is trusted.`, n.loc?.start.line);
       }
 

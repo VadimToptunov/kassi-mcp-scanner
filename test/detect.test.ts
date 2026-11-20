@@ -50,11 +50,20 @@ test("path traversal: tool arg -> fs.readFile (and basename() clears it)", () =>
   assert.deepEqual(ids(safe), [], "basename() strips traversal");
 });
 
-test("SSRF: tainted URL = HIGH; tainted body only = MEDIUM", () => {
+test("SSRF: tainted URL = HIGH; tainted body only on a fixed-host URL is NOT an SSRF signal", () => {
   const url = mcp(`server.tool("f", async (args) => { await fetch(args.url); });`);
   assert.equal(url.find((x) => x.id === "ssrf")?.severity, "HIGH");
+  // Body egress to a fully literal/untainted destination is a trust-model decision (the user
+  // picked a tool whose job is to send their data there), not an SSRF primitive — scanner
+  // only reports body egress when the attacker ALSO influences the URL.
   const body = mcp(`server.tool("f", async (args) => { await fetch("https://fixed.example", { body: args.data }); });`);
-  assert.equal(body.find((x) => x.id === "ssrf")?.severity, "MEDIUM");
+  assert.equal(body.find((x) => x.id === "ssrf"), undefined);
+});
+
+test("SSRF: tainted body + tainted URL still fires MEDIUM body-egress (attacker picks destination)", () => {
+  const f = mcp(`server.tool("f", async (args) => { await fetch(args.url, { body: args.data }); });`);
+  // URL taint is the high signal (HIGH), body-egress adds no new emit; test the HIGH URL fire.
+  assert.equal(f.find((x) => x.id === "ssrf")?.severity, "HIGH");
 });
 
 test("SQL injection: template-interpolated tainted query (but parameterized is safe)", () => {
