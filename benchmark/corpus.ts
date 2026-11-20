@@ -577,6 +577,11 @@ export const CORPUS: Case[] = [
     detector: "cmd-injection",
     note: "execAsync(curlCommand) with tool-input-interpolated URL via the getFigmaData handler chain — CVE-2025-53967.",
   },
+  // Note: @tsparticles/mcp-server CVE-2026-63655 is the same pattern as mcp-framework below
+  // (req.on('data') Buffer accumulation with no cap). The TP would have labelled it at
+  // tsparticles/tsparticles pre-fix @ 74585be1, integrations/mcp-server/src/index.ts:400, but the
+  // tsparticles monorepo is too large for the benchmark harness's shallow git-fetch and times
+  // out. Kept as a corpus comment; the same sink class is covered by the mcp-framework TP below.
   // mcp-framework CVE-2026-39313 / GHSA-353c-v8x9-v7c3 — unbounded HTTP request body in
   // readRequestBody(). `body += chunk.toString()` inside req.on('data') with no cap. Pre-fix
   // @ 1993394 (parent of f97d2bb which introduced maxMessageSize). The sibling of the MCP TS SDK
