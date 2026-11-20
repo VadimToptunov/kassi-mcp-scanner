@@ -152,7 +152,7 @@ const VALIDATOR_METHOD = /^(startsWith|endsWith|includes|match|test|has|search|i
  *  path, not the whole `args` object; walking into a MemberExpression base and clearing `args` falsely
  *  invalidated every downstream `args.anythingElse` and missed real CVEs where a handler validates one
  *  field of its input and then uses another. Same rule for the receiver of a validator method call. */
-function contentValidatedInTest(test: Node, taint: Set<string>, skipWeakShell = false): Set<string> {
+function contentValidatedInTest(test: Node, taint: Set<string>, skipWeakShell = false, allowTestInNegated = false): Set<string> {
   const validated = new Set<string>();
   const addIfTaintedIdent = (node: Node | undefined) => {
     if (node?.type === "Identifier" && taint.has(node.name)) validated.add(node.name);
@@ -169,8 +169,15 @@ function contentValidatedInTest(test: Node, taint: Set<string>, skipWeakShell = 
         const name = memberName(c.callee) || (c.callee?.type === "Identifier" ? c.callee.name : "");
         if (/(?:^|\.)(?:is|can|has|check|verify|ensure|require)\w*(?:Command|Cmd|Shell|Exec|Script)\w*$|(?:^|\.)\w*(?:Command|Cmd|Shell|Exec|Script)\w*(?:IsAllowed|Allowed|Valid|Safe)$/i.test(name)) return;
       }
-      for (const a of c.arguments ?? []) addIfTaintedIdent(a); // predicate(x) / allow.has(x) / RE.test(x)
-      if (c.callee?.type === "MemberExpression" && VALIDATOR_METHOD.test(c.callee.property?.name ?? "")) addIfTaintedIdent(c.callee.object); // x.startsWith(B)
+      // `re.test(x)` is polarity-ambiguous. In the POSITIVE form it is usually a blocklist
+      // (`if (BAD.some(re => re.test(x))) throw`) whose surviving branch keeps x raw —
+      // MCPGoat's SQLi challenge is the canonical example. In the NEGATED form it is usually
+      // an allowlist (`if (!/^[a-z0-9]+$/.test(name)) throw`) whose surviving x is good.
+      // guardValidatedNames carries the negation parity through `allowTestInNegated`.
+      const methodName = c.callee?.type === "MemberExpression" ? (c.callee.property?.name ?? "") : "";
+      if (methodName === "test" && !allowTestInNegated) return;
+      for (const a of c.arguments ?? []) addIfTaintedIdent(a); // predicate(x) / allow.has(x)
+      if (c.callee?.type === "MemberExpression" && VALIDATOR_METHOD.test(methodName)) addIfTaintedIdent(c.callee.object); // x.startsWith(B)
     },
   });
   return validated;
@@ -180,7 +187,12 @@ function guardValidatedNames(fn: Node, taint: Set<string>, skipWeakShell = false
   walk.simple(fn as any, {
     IfStatement(n: any) {
       if (!bounces(n.consequent)) return;
-      for (const v of contentValidatedInTest(n.test, taint, skipWeakShell)) validated.add(v);
+      // `if (!X) throw` carries allowlist polarity → credit `.test()` args as validated.
+      // `if (X) throw` is a positive-form guard → leave `.test()` ambiguous and un-credited.
+      // Logical-AND / OR at the top level is treated as positive (too varied to analyse).
+      const negated = n.test?.type === "UnaryExpression" && n.test.operator === "!";
+      const inner = negated ? n.test.argument : n.test;
+      for (const v of contentValidatedInTest(inner, taint, skipWeakShell, negated)) validated.add(v);
     },
   });
   return validated;
@@ -403,18 +415,28 @@ function buildIndex(parsed: Array<{ file: string; ast: Node }>): Map<string, Ind
     idx.set(key, list);
   };
   const isFn = (n: Node | undefined) => n && (n.type === "ArrowFunctionExpression" || n.type === "FunctionExpression");
+  const indexObjectExpr = (name: string, obj: any, file: string) => {
+    for (const p of obj.properties ?? []) {
+      const k = p.key?.name ?? p.key?.value;
+      if (typeof k === "string" && isFn(p.value)) add(`${name}.${k}`, p.value, file);
+    }
+  };
   for (const { file, ast } of parsed) {
     walk.simple(ast as any, {
       FunctionDeclaration(n: any) { if (n.id?.name) add(n.id.name, n, file); },
       VariableDeclarator(n: any) {
         if (n.id?.type !== "Identifier" || !n.init) return;
         if (isFn(n.init)) add(n.id.name, n.init, file);
-        else if (n.init.type === "ObjectExpression") {
-          for (const p of n.init.properties ?? []) {
-            const k = p.key?.name ?? p.key?.value;
-            if (typeof k === "string" && isFn(p.value)) add(`${n.id.name}.${k}`, p.value, file);
-          }
-        }
+        else if (n.init.type === "ObjectExpression") indexObjectExpr(n.id.name, n.init, file);
+      },
+      // Late binding: `let handle: Handle | null = null; handle = { all: (sql) => ... }`.
+      // MCPGoat's SQLi challenge shape — the ObjectExpression is attached to a pre-declared
+      // let via assignment, not at declaration. Without this the cross-closure `handle.all(sql)`
+      // call target can't be resolved.
+      AssignmentExpression(n: any) {
+        if (n.operator !== "=" || n.left?.type !== "Identifier") return;
+        if (isFn(n.right)) add(n.left.name, n.right, file);
+        else if (n.right?.type === "ObjectExpression") indexObjectExpr(n.left.name, n.right, file);
       },
       MethodDefinition(n: any) { // class methods: X.method via the enclosing class name is hard; index bare method name
         if (n.key?.name && isFn(n.value)) add(n.key.name, n.value, file);
@@ -583,7 +605,7 @@ interface Ctx {
 /** Analyze one function with a taint seed; emit sinks and recurse into forwarded functions.
  *  `seedPathOnly` names seed params whose taint is only a path suffix on a fixed host (forwarded from
  *  a caller that built the URL) — so a downstream `fetch(param)` is path manipulation, not host SSRF. */
-function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: number, visited: Set<Node>, via: string, seedPathOnly: string[] = []): void {
+function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: number, visited: Set<Node>, via: string, seedPathOnly: string[] = [], sqlSeed: string[] = []): void {
   if (!fn || visited.has(fn) || depth > MAX_DEPTH) return;
   visited.add(fn);
   const { taint, cmdTaint } = taintOf(fn, seed);
@@ -593,6 +615,10 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
   const ssrfTaint = new Set<string>([...taint].filter((n) => !ssrfSafe.has(n)));
   for (const w of ssrfWeak) ssrfTaint.add(w);
   const sqlBuilt = strBuiltFromTaint(fn, taint);
+  // Cross-forward inheritance: caller passed a template/concat-built SQL expression into a param.
+  // That param's name is therefore "built from taint" in THIS function, so it fires a SQL sink
+  // `db.prepare(param)` or forwards into `handle.all(param)` (MCPGoat cross-closure case).
+  for (const s of sqlSeed) sqlBuilt.add(s);
   const protoGuarded = hasProtoGuard(fn, ctx.idx); // a __proto__/constructor key guard (here or in a resolved merge helper) suppresses merge sinks
   const pathOnly = new Set<string>(seedPathOnly);
   for (const n of urlPathOnlyNames(fn, taint)) pathOnly.add(n);
@@ -717,13 +743,22 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
         const params: Node[] = resolved.fn.params ?? [];
         const nextSeed = new Set<string>();
         const nextPathOnly = new Set<string>();
+        const nextSqlSeed = new Set<string>();
         args.forEach((a, i) => {
-          if (!tainted(a)) return;
+          // A SQL-built arg forwards even if its own Identifier isn't in the taint set — mirror
+          // Python's sql_seed propagation so `handle.all(sql)` with sql = `SELECT ... ${term}` is
+          // followed into the arrow function where `db.prepare(sql).all()` is the real sink.
+          const isSqlBuilt = isConcatOrTemplate(a) ? refsTaint(a, taint) : (a?.type === "Identifier" && sqlBuilt.has(a.name));
+          if (!tainted(a) && !isSqlBuilt) return;
           const p = params[i] ?? params.find((pp) => pp?.type === "RestElement");
           const isPath = (a?.type === "Identifier" && pathOnly.has(a.name)) || classifyUrlTaint(a, taint) === "path";
-          for (const nm of paramNames(p)) { nextSeed.add(nm); if (isPath) nextPathOnly.add(nm); }
+          for (const nm of paramNames(p)) {
+            nextSeed.add(nm);
+            if (isPath) nextPathOnly.add(nm);
+            if (isSqlBuilt) nextSqlSeed.add(nm);
+          }
         });
-        if (nextSeed.size) analyzeFn(resolved.fn, [...nextSeed], resolved.file, ctx, depth + 1, visited, via ? `${via} -> ${full || bare}` : (full || bare), [...nextPathOnly]);
+        if (nextSeed.size) analyzeFn(resolved.fn, [...nextSeed], resolved.file, ctx, depth + 1, visited, via ? `${via} -> ${full || bare}` : (full || bare), [...nextPathOnly], [...nextSqlSeed]);
       }
     },
     TaggedTemplateExpression(n: any) {

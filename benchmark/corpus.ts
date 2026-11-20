@@ -495,4 +495,25 @@ export const CORPUS: Case[] = [
     detector: "sql-injection",
     note: "f-string SWITCH `{catalog_name}` reached from a @mcp.tool handler through a three-hop self.call_tool dispatcher — CVE-2025-66335.",
   },
+  // MCPGoat — the deliberately-vulnerable SQLi challenge, cross-closure dispatch via a late-bound
+  // module `let handle: Handle | null = null` + `handle = { all: (sql) => db.prepare(sql).all() }`.
+  // Previously missed for two reasons: (1) the ObjectExpression was attached after declaration, so
+  // `handle.all` was never indexed as a call target; (2) the moderate challenge's
+  // `if (BLACKLIST.some(re => re.test(term))) return` was mistakenly credited as a validator,
+  // which dropped term from taint before the sink. Fixing late-binding indexing, `.test()` polarity,
+  // and SQL-built taint propagation across the forward surfaced the real sink at db.ts:43.
+  // The sibling `network_ping` cmd-injection is NOT labelled here — the SECURE branch holds a
+  // negated `.test(host)` allowlist (`if (lvl === "secure") { if (!/.../ .test(host)) ... }`) that
+  // this scanner's flat guard-walk currently mistakes for a fn-wide validator; a narrow TP there
+  // would need branch-scoped guard tracking (documented engine limitation).
+  {
+    id: "tp-mcpgoat-sqli-cross-closure",
+    label: "TP",
+    repo: "SabyasachiDhal/MCPGoat",
+    sha: "80ceaf7",
+    path: "src/db.ts",
+    line: 43,
+    detector: "sql-injection",
+    note: "Tool-input SQL built from term reaches db.prepare(sql).all() inside the handle.all arrow — cross-closure dispatch.",
+  },
 ];
