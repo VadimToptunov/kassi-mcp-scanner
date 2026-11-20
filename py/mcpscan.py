@@ -424,28 +424,58 @@ def is_handler(fn, allow_fastapi=False, allow_autogen=False):
 
 def build_index(parsed):
     idx = {}
+    # id(fn) -> innermost enclosing class name, for ANY function node — including methods
+    # nested inside methods (a handler defined inside `register_tools(self)`). Used by
+    # resolve_call to resolve `self.NAME` to the method on the current class, even when
+    # `NAME` is defined on several unrelated classes across the project (Doris CVE-2025-66335
+    # chain: `self.call_tool` has six hits across two client classes + tools_manager, which
+    # bare-name lookup can't disambiguate). Stashed as `__class_of__` on the idx dict.
+    class_of = {}
 
     def add(key, fn, file):
         idx.setdefault(key, []).append((fn, file))
 
+    def walk_scope(node, cls_stack, is_class_body_child):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            add(node.name, node, _current_file[0])
+            if cls_stack:
+                # record every function under the INNERMOST enclosing class
+                class_of[id(node)] = cls_stack[-1]
+                if is_class_body_child:
+                    # also index the Class.method key once, so dotted lookup works
+                    add(f"{cls_stack[-1]}.{node.name}", node, _current_file[0])
+            for child in ast.iter_child_nodes(node):
+                walk_scope(child, cls_stack, False)
+        elif isinstance(node, ast.ClassDef):
+            cls_stack.append(node.name)
+            for child in node.body:
+                walk_scope(child, cls_stack, True)
+            cls_stack.pop()
+        else:
+            for child in ast.iter_child_nodes(node):
+                walk_scope(child, cls_stack, False)
+
+    _current_file = [None]
     for file, tree in parsed:
-        for n in ast.walk(tree):
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                add(n.name, n, file)
-            elif isinstance(n, ast.ClassDef):
-                for m in n.body:
-                    if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        add(m.name, m, file)
-                        add(f"{n.name}.{m.name}", m, file)
+        _current_file[0] = file
+        walk_scope(tree, [], False)
+    idx["__class_of__"] = class_of
     return idx
 
 
-def resolve_call(callee, idx):
+def resolve_call(callee, idx, caller_class=None):
     keys = []
     d = dotted(callee)
     if d:
+        # Class-scoped method resolution: `self.NAME` or `cls.NAME` inside a method of
+        # class C resolves to `C.NAME` if that exists in the index — this fixes the
+        # Doris 3-hop chain where the same method name shows up on several unrelated
+        # classes and bare-name lookup bails as ambiguous.
+        parts = d.split(".")
+        if caller_class and len(parts) == 2 and parts[0] in ("self", "cls"):
+            keys.append(f"{caller_class}.{parts[1]}")
         keys.append(d)
-        keys.append(d.split(".")[-1])  # bare method/function name
+        keys.append(parts[-1])  # bare method/function name (last resort)
     for k in keys:
         hit = idx.get(k)
         if hit:
@@ -501,6 +531,7 @@ def analyze_fn(fn, seed, file, ctx, depth, visited, via, sql_seed=None):
     where = f"MCP {label}"
     out = ctx["out"]
     idx = ctx["idx"]
+    caller_class = idx.get("__class_of__", {}).get(id(fn))
     # SSRF-specific taint: drop names a COMPLETE private-net guard protects, re-add names only an
     # INCOMPLETE (bypassable) guard "cleared". Other sinks keep the generic guard-cleared `taint`.
     ssrf_safe, ssrf_weak = ssrf_guard_sets(fn, seed, idx)
@@ -580,7 +611,7 @@ def analyze_fn(fn, seed, file, ctx, depth, visited, via, sql_seed=None):
 
             # cross-function forward (not into guards) — accumulated below, not emitted per site.
             if not is_sanitized(n):
-                resolved = resolve_call(n.func, idx)
+                resolved = resolve_call(n.func, idx, caller_class=caller_class)
                 if resolved and id(resolved[0]) not in visited:
                     cfn, cfile = resolved
                     params = fn_params(cfn)

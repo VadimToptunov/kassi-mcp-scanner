@@ -477,4 +477,22 @@ export const CORPUS: Case[] = [
     detector: "ssrf",
     note: "Tool-controlled url reaches fetch(current, ...) in the redirect loop before the dispatcher-gated form of the helper was landed.",
   },
+  // Apache Doris MCP server — CVE-2025-66335, pre-fix @ a125a2f (parent of the "fix some security
+  // issues" sweep that introduced the SWITCH-identifier validator in utils/db.py). Three-hop
+  // string-indirect dispatch: `@mcp.tool("get_sql_profile")` -> `self.call_tool("get_sql_profile",
+  // {catalog_name})` -> elif-ladder in tools_manager.call_tool -> `self._get_sql_profile_tool(args)`
+  // -> `self.sql_analyzer.get_sql_profile(catalog_name=...)` -> `connection.execute(f"SWITCH
+  // \`{catalog_name}\`")` at utils/analysis_tools.py:519. The chain previously missed because
+  // `self.call_tool` resolved to six method nodes across two client classes + tools_manager, which
+  // bare-name resolve_call treated as ambiguous. Class-scoped `self.NAME` resolution unblocked it.
+  {
+    id: "tp-doris-mcp-switch-catalog-cve-2025-66335",
+    label: "TP",
+    repo: "apache/doris-mcp-server",
+    sha: "a125a2f",
+    path: "doris_mcp_server/utils/analysis_tools.py",
+    line: 519,
+    detector: "sql-injection",
+    note: "f-string SWITCH `{catalog_name}` reached from a @mcp.tool handler through a three-hop self.call_tool dispatcher — CVE-2025-66335.",
+  },
 ];
