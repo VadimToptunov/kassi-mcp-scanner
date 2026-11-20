@@ -184,17 +184,33 @@ function contentValidatedInTest(test: Node, taint: Set<string>, skipWeakShell = 
 }
 function guardValidatedNames(fn: Node, taint: Set<string>, skipWeakShell = false): Set<string> {
   const validated = new Set<string>();
-  walk.simple(fn as any, {
-    IfStatement(n: any) {
-      if (!bounces(n.consequent)) return;
-      // `if (!X) throw` carries allowlist polarity → credit `.test()` args as validated.
-      // `if (X) throw` is a positive-form guard → leave `.test()` ambiguous and un-credited.
-      // Logical-AND / OR at the top level is treated as positive (too varied to analyse).
-      const negated = n.test?.type === "UnaryExpression" && n.test.operator === "!";
-      const inner = negated ? n.test.argument : n.test;
-      for (const v of contentValidatedInTest(inner, taint, skipWeakShell, negated)) validated.add(v);
-    },
-  });
+  // Only credit guards whose bounce dominates the rest of the function body — i.e. the
+  // if-throw/return sits at the TOP of the fn's own block. A guard nested inside another
+  // branch (e.g. MCPGoat's `if (lvl === "secure") { if (!/.../.test(host)) return; ... }`
+  // with execAsync still reachable from the outer scope after the whole if-tree) validates
+  // the arg only for that branch, not for sinks outside it. This flat-walk heuristic avoids
+  // a full dominator analysis at the cost of being conservative: a guard-then-sink that
+  // lives entirely inside one branch stays un-credited (falls back to the sink firing),
+  // which is the FP-averse direction for a lead generator.
+  const body = (fn as any).body;
+  const stmts: Node[] = Array.isArray(body?.body) ? body.body : [];
+  const creditFromStmt = (stmt: Node) => {
+    if (stmt?.type !== "IfStatement" || !bounces(stmt.consequent)) return;
+    // `if (!X) throw` carries allowlist polarity → credit `.test()` args as validated.
+    // `if (X) throw` is a positive-form guard → leave `.test()` ambiguous and un-credited.
+    // Logical-AND / OR at the top level is treated as positive (too varied to analyse).
+    const negated = stmt.test?.type === "UnaryExpression" && stmt.test.operator === "!";
+    const inner = negated ? stmt.test.argument : stmt.test;
+    for (const v of contentValidatedInTest(inner, taint, skipWeakShell, negated)) validated.add(v);
+  };
+  for (const stmt of stmts) {
+    creditFromStmt(stmt);
+    // A `try { guard; … }` at the top level still logically runs its guard once on entry;
+    // credit guards directly at the start of the try block too, mirroring the fn-body shape.
+    if (stmt?.type === "TryStatement" && Array.isArray(stmt.block?.body)) {
+      for (const inner of stmt.block.body) creditFromStmt(inner);
+    }
+  }
   return validated;
 }
 /** Tainted names content-validated UNDER a negation (`if (!allow.has(x)) throw`, `if (!x.startsWith(B))

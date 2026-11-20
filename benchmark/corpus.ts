@@ -495,17 +495,13 @@ export const CORPUS: Case[] = [
     detector: "sql-injection",
     note: "f-string SWITCH `{catalog_name}` reached from a @mcp.tool handler through a three-hop self.call_tool dispatcher — CVE-2025-66335.",
   },
-  // MCPGoat — the deliberately-vulnerable SQLi challenge, cross-closure dispatch via a late-bound
-  // module `let handle: Handle | null = null` + `handle = { all: (sql) => db.prepare(sql).all() }`.
-  // Previously missed for two reasons: (1) the ObjectExpression was attached after declaration, so
-  // `handle.all` was never indexed as a call target; (2) the moderate challenge's
-  // `if (BLACKLIST.some(re => re.test(term))) return` was mistakenly credited as a validator,
-  // which dropped term from taint before the sink. Fixing late-binding indexing, `.test()` polarity,
-  // and SQL-built taint propagation across the forward surfaced the real sink at db.ts:43.
-  // The sibling `network_ping` cmd-injection is NOT labelled here — the SECURE branch holds a
-  // negated `.test(host)` allowlist (`if (lvl === "secure") { if (!/.../ .test(host)) ... }`) that
-  // this scanner's flat guard-walk currently mistakes for a fn-wide validator; a narrow TP there
-  // would need branch-scoped guard tracking (documented engine limitation).
+  // MCPGoat — the deliberately-vulnerable SQLi + cmd-injection challenges. Both sinks were missed
+  // across three overlapping engine gaps: (1) `let handle; handle = { all: (sql) => ... }` late-
+  // bound ObjectExpression wasn't a resolvable call target; (2) `BLACKLIST.some(re => re.test(x))`
+  // was over-credited as a validator; (3) `if (lvl === "secure") { if (!/.../.test(host)) ... }`
+  // nested inside a branch leaked allowlist-credit for host to the outer scope's execAsync sink.
+  // Fixing late-binding indexing, `.test()` polarity, sqlSeed cross-forward, and branch-scoped
+  // guard credit surfaces the SQLi at db.ts:43 and the cmd-injection at challenges.ts:387.
   {
     id: "tp-mcpgoat-sqli-cross-closure",
     label: "TP",
@@ -515,5 +511,15 @@ export const CORPUS: Case[] = [
     line: 43,
     detector: "sql-injection",
     note: "Tool-input SQL built from term reaches db.prepare(sql).all() inside the handle.all arrow — cross-closure dispatch.",
+  },
+  {
+    id: "tp-mcpgoat-cmd-injection-network-ping",
+    label: "TP",
+    repo: "SabyasachiDhal/MCPGoat",
+    sha: "80ceaf7",
+    path: "src/challenges.ts",
+    line: 387,
+    detector: "cmd-injection",
+    note: "execAsync(`ping -c 1 ${host}`) after a `.test()` blocklist in moderate/difficult branches; the allowlist in the secure branch no longer bleeds into outer scope.",
   },
 ];
