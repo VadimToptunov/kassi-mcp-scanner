@@ -67,30 +67,31 @@ with a notice (the TS/JS scan is unaffected).
 
 ## Precision & recall (measured)
 
-Measured on **42 hand-labeled real-world cases**: FP sites whose scanner findings turned out
+Measured on **44 hand-labeled real-world cases**: FP sites whose scanner findings turned out
 false under hand inspection, plus TP cases drawn from publicly disclosed MCP CVEs (godot-mcp
 / CVE-2026-25546, aws-mcp / CVE-2026-5059, sf-mcp-server / CVE-2026-26029, awesome-cursor-mpc-server
 / CVE-2026-7629, command-executor-mcp-server / CVE-2026-7593, mcp-server-semgrep / CVE-2026-7446,
-apache/doris-mcp-server / CVE-2025-66335), from GHSA-f897-62hf-6gxq against the MCP TypeScript SDK
-itself (unbounded body + JSON-RPC batch), and from the Damn-Vulnerable-MCP-Server, MCPGoat,
-CKAN-MCP-Server, and Anthropic's archived sqlite reference MCP (the Trend-Micro-reported classic
-SQLi) pre-fix commits. Each case names one labeled fact — "detector X must fire at this file:line"
-or "detector X must not fire here" — and the harness clones at the pinned commit SHA, runs the
+apache/doris-mcp-server / CVE-2025-66335, modelcontextprotocol/typescript-sdk UriTemplate /
+CVE-2026-0621), from GHSA-f897-62hf-6gxq against the MCP TypeScript SDK itself (unbounded body
++ JSON-RPC batch), and from the Damn-Vulnerable-MCP-Server, MCPGoat, CKAN-MCP-Server, and
+Anthropic's archived sqlite reference MCP (the Trend-Micro-reported classic SQLi) pre-fix
+commits. Each case names one labeled fact — "detector X must fire at this file:line" or
+"detector X must not fire here" — and the harness clones at the pinned commit SHA, runs the
 scanner, and scores a hit/miss/clean/polluted per case. Precision and recall are reported per
 detector class:
 
 ```
 sql-injection    P=100%  R=100%   (4 hits: archived sqlite-MCP ×2, Doris CVE-2025-66335, MCPGoat SQLi; 3 FP sites clean)
-cmd-injection    P=100%  R=100%   (6 hits on real CVEs, 5 FP sites clean)
+cmd-injection    P=100%  R=100%   (7 hits: 6 CVEs + MCPGoat network_ping, 5 FP sites clean)
 path-traversal   P=100%  R=100%   (4 hits, 3 FP sites clean)
 code-exec        P=100%  R=100%   (aws-mcp runInContext + DVMCP challenge 8)
 tool-poisoning   P=100%  R=100%   (4 hits on DVMCP <IMPORTANT>-wrapped injections)
 ssrf             P=100%  R=100%   (2 hits on CKAN-MCP pre-fix)
 unbounded-body   P=100%  R=100%   (1 hit on MCP TypeScript SDK pre-fix, 3 FP sites clean)
 unbounded-batch  P=100%  R=100%   (1 hit on MCP TypeScript SDK pre-fix, 1 FP site clean)
-redos            —                (3 FP sites clean, no TP yet)
+redos            P=100%  R=100%   (1 hit: MCP TypeScript SDK UriTemplate CVE-2026-0621, 3 FP sites clean)
 
-overall          P=100%  R=100%   (42 cases)
+overall          P=100%  R=100%   (44 cases)
 ```
 
 Reproduce with `tsx benchmark/run.ts` (clones each labeled repo on first run; cache is in

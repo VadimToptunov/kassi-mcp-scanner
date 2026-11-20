@@ -659,6 +659,22 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
   };
   // a SQL arg is injectable if it's an inline template/concat of taint, or a var built that way
   const sqlInterp = (a: Node | undefined) => isConcatOrTemplate(a) || (a?.type === "Identifier" && sqlBuilt.has(a.name));
+  // Names bound in this function to `new RegExp(<dynamic>)` — regex objects whose pattern is built
+  // at runtime from concatenated strings. A `tainted.match(name)` into such a dynamic regex is a
+  // likely ReDoS vector when any string literal reachable through the regex construction carries a
+  // catastrophic-backtracking shape; the TypeScript SDK's UriTemplate.match (CVE-2026-0621 /
+  // GHSA-cqwc-fm46-7fff) is the canonical case — partToRegExp assembles `([^/]+(?:,[^/]+)*)` into
+  // the pattern that match() compiles and runs against the attacker's URI.
+  const dynamicRegexNames = new Set<string>();
+  walk.simple(fn as any, {
+    VariableDeclarator(d: any) {
+      if (d.id?.type !== "Identifier" || d.init?.type !== "NewExpression") return;
+      const name = d.init.callee?.name ?? memberName(d.init.callee) ?? "";
+      if (!/^(?:.*\.)?RegExp$/.test(name)) return;
+      const arg0 = d.init.arguments?.[0];
+      if (arg0 && arg0.type !== "Literal") dynamicRegexNames.add(d.id.name);
+    },
+  });
 
   const emit = (id: string, cwe: string, severity: Severity, title: string, detail: string, line?: number) =>
     ctx.out.push({ id, cwe, severity, title: `${title} in MCP ${where}`, detail, file, line, handler: where });
@@ -746,16 +762,28 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
       // `env.AI_SEARCH.search({query})` or `grid.match([x,y])` — not a regex pattern, so skip.
       const redosArg0Shape = args[0]?.type;
       const notRegexShape = redosArg0Shape === "ObjectExpression" || redosArg0Shape === "ArrayExpression";
+      // A `.match`/`.search`/… that resolves to a user-defined function in THIS project is a
+      // custom method that happens to share the name (e.g. UriTemplate.match(uri)) — it's not
+      // String.prototype.match, so its first arg isn't a regex pattern. Skip the HIGH emit and
+      // let the cross-forward take over; the real ReDoS, if any, is inside that method's body.
+      const propResolvesInProject = REDOS_PAT_METHOD.test(prop) && !!resolveCall(callee, ctx.idx);
       if ((bare === "RegExp" || /(^|\.)RegExp$/.test(full)) && tainted(args[0]))
         emit("redos", "CWE-1333", "HIGH", "Tool input is compiled into a regular expression",
           `Attacker-influenced MCP input is the pattern of \`${full || bare}(...)\` — a crafted pattern (catastrophic backtracking or a huge pattern) hangs the event loop (ReDoS). Validate/bound the pattern, or don't build regexes from tool input.`, n.loc?.start.line);
-      else if (REDOS_PAT_METHOD.test(prop) && !notRegexShape && tainted(args[0]))
+      else if (REDOS_PAT_METHOD.test(prop) && !notRegexShape && !propResolvesInProject && tainted(args[0]))
         emit("redos", "CWE-1333", "HIGH", "Tool input is used as a regular-expression pattern",
           `Attacker-influenced MCP input is the pattern passed to \`${full}(...)\` — a crafted regex causes catastrophic backtracking (ReDoS). Treat tool input as a literal (escape it) rather than a pattern.`, n.loc?.start.line);
       // ReDoS (MEDIUM): tainted INPUT tested against a statically catastrophic regex literal.
       else if (REDOS_PAT_METHOD.test(prop) && refsTaint(callee?.object, taint) && isEvilRegexLiteral(args[0]))
         emit("redos", "CWE-1333", "MEDIUM", "Tool input is matched against a catastrophic regex",
           `Attacker-influenced MCP input is matched by \`${full}(...)\` against a regex with nested quantifiers (catastrophic backtracking) — a crafted input hangs the event loop (ReDoS). Rewrite the regex to avoid nested quantifiers, or cap input length.`, n.loc?.start.line);
+      // ReDoS (MEDIUM): tainted INPUT matched against a RUNTIME-ASSEMBLED regex (`new RegExp(x)`
+      // where x is not a plain literal). The compiled pattern's shape isn't visible here, but a
+      // dynamically-assembled regex that ingests attacker data is the exact UriTemplate shape of
+      // CVE-2026-0621 / GHSA-cqwc-fm46-7fff — safe to flag MEDIUM even without proving the shape.
+      else if (REDOS_PAT_METHOD.test(prop) && refsTaint(callee?.object, taint) && args[0]?.type === "Identifier" && dynamicRegexNames.has(args[0].name))
+        emit("redos", "CWE-1333", "MEDIUM", "Tool input is matched against a runtime-assembled regex",
+          `Attacker-influenced MCP input is matched by \`${full}(...)\` against a regex compiled at runtime from assembled strings — if any assembled fragment has nested quantifiers (e.g. \`([^/]+(?:,[^/]+)*)\`), a crafted input hangs the event loop (ReDoS; UriTemplate CVE-2026-0621 pattern). Cap input length, or move the match to a linear-time matcher.`, n.loc?.start.line);
 
       // cross-function forward: a tainted arg handed to a resolvable function -> follow it.
       // but NOT into a guard/validator (validatePath/sanitize/…): its internals legitimately

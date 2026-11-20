@@ -522,4 +522,18 @@ export const CORPUS: Case[] = [
     detector: "cmd-injection",
     note: "execAsync(`ping -c 1 ${host}`) after a `.test()` blocklist in moderate/difficult branches; the allowlist in the secure branch no longer bleeds into outer scope.",
   },
+  // CVE-2026-0621 / GHSA-cqwc-fm46-7fff — ReDoS in the MCP TypeScript SDK's UriTemplate.match.
+  // partToRegExp assembles `([^/]+(?:,[^/]+)*)` into a dynamic regex compiled with `new RegExp(pattern)`;
+  // `uri.match(regex)` on attacker-provided URIs causes catastrophic backtracking. Pre-fix @ a0c9b134
+  // (parent of the backport fix b392f02 in v1.25.2). Caught by the runtime-assembled-regex MEDIUM tier.
+  {
+    id: "tp-mcp-ts-sdk-uri-template-redos-cve-2026-0621",
+    label: "TP",
+    repo: "modelcontextprotocol/typescript-sdk",
+    sha: "a0c9b134",
+    path: "src/shared/uriTemplate.ts",
+    line: 268,
+    detector: "redos",
+    note: "uri.match(regex) where regex = new RegExp(partToRegExp-assembled nested-quantifier pattern) — CVE-2026-0621.",
+  },
 ];
