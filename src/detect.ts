@@ -140,6 +140,120 @@ function bounces(node: Node | undefined): boolean {
   return false;
 }
 
+interface FileImports {
+  byName: Map<string, string>; // local binding name -> module specifier it was imported/required from
+  modules: Set<string>; // every imported/required module specifier in the file
+}
+
+/** Per-file map of import/require bindings, so a sink can be gated on the callee's ORIGIN module rather
+ *  than a name match alone (kills "local function named unserialize" FPs; enables destructured-import
+ *  SSTI like `import { compile } from "handlebars"`). Covers default/named/namespace imports and
+ *  `const x = require("m")` / `const { a } = require("m")` / `const x = require("m").y`. */
+function collectImports(ast: Node): FileImports {
+  const byName = new Map<string, string>();
+  const modules = new Set<string>();
+  const reqMod = (call: any): string | null =>
+    call?.type === "CallExpression" && call.callee?.name === "require" && call.arguments?.[0]?.type === "Literal"
+      ? String(call.arguments[0].value) : null;
+  walk.simple(ast as any, {
+    ImportDeclaration(n: any) {
+      const mod = n.source?.value != null ? String(n.source.value) : "";
+      if (!mod) return;
+      modules.add(mod);
+      for (const s of n.specifiers ?? []) { const l = s.local?.name; if (l) byName.set(l, mod); }
+    },
+    VariableDeclarator(n: any) {
+      const init = n.init;
+      const direct = reqMod(init); // const x = require("m")
+      const viaMember = init?.type === "MemberExpression" ? reqMod(init.object) : null; // const x = require("m").y
+      const mod = direct ?? viaMember;
+      if (!mod) return;
+      modules.add(mod);
+      if (n.id?.type === "Identifier") byName.set(n.id.name, mod);
+      else if (direct && n.id?.type === "ObjectPattern") // const { a, b: c } = require("m")
+        for (const p of n.id.properties ?? []) { const l = p.value?.name ?? p.key?.name; if (l) byName.set(l, mod); }
+    },
+  });
+  return { byName, modules };
+}
+
+/** File-level `const NAME = "literal"` and `const NAME = [ ... ]` bindings — lets the arg-injection sink
+ *  resolve a program name hoisted to a const (`const GIT = "git"`) and an args array built one line above
+ *  the call (`const argv = ["clone", url]`). Flow-insensitive; last writer wins. */
+function collectConstBindings(ast: Node): { str: Map<string, string>; arr: Map<string, Node> } {
+  const str = new Map<string, string>();
+  const arr = new Map<string, Node>();
+  walk.simple(ast as any, {
+    VariableDeclarator(n: any) {
+      if (n.id?.type !== "Identifier") return;
+      if (n.init?.type === "Literal" && typeof n.init.value === "string") str.set(n.id.name, n.init.value);
+      else if (n.init?.type === "ArrayExpression") arr.set(n.id.name, n.init);
+    },
+  });
+  return { str, arr };
+}
+
+/** Resolve a child_process program argument to its basename: a string literal, a no-substitution template
+ *  literal, or a const-bound string; strips a path prefix and a Windows executable suffix (`/usr/bin/git`,
+ *  `git.exe` -> `git`). Returns "" if it is not a static string. */
+function argvProgramName(node: Node | undefined, constStr: Map<string, string>): string {
+  let s: string | undefined;
+  if (node?.type === "Literal" && typeof node.value === "string") s = node.value;
+  else if (node?.type === "Identifier") s = constStr.get(node.name);
+  else if (node?.type === "TemplateLiteral" && (node.expressions?.length ?? 0) === 0 && (node.quasis?.length ?? 0) === 1)
+    s = node.quasis[0]?.value?.cooked ?? node.quasis[0]?.value?.raw;
+  if (s == null) return "";
+  const base = s.split(/[\\/]/).pop() || "";
+  return base.replace(/\.(exe|cmd|bat|com|ps1)$/i, "");
+}
+
+/** An end-of-options `--` sentinel: an inline string literal, or a const-bound one (`const SEP = "--"`). */
+function isDoubleDash(el: Node | undefined, constStr: Map<string, string>): boolean {
+  if (el?.type === "Literal") return el.value === "--";
+  if (el?.type === "Identifier") return constStr.get(el.name) === "--";
+  return false;
+}
+
+/** True if a bouncing guard in `fn` rejects a leading-`-` value for the element's name — a valid
+ *  arg-injection remediation (`if (/^-/.test(ref)) throw`, `if (ref.startsWith("-")) return`,
+ *  `if (ref[0] === "-") throw`). The generic guard engine already credits startsWith/match by dropping
+ *  the name from taint; this also credits the idiomatic `/^-/.test(x)` form it leaves tainted. */
+function leadingDashGuarded(fn: Node, el: Node | undefined): boolean {
+  const key = el?.type === "Identifier" ? el.name : memberName(el);
+  if (!key) return false;
+  const refsKey = (node: any): boolean => {
+    if (!node) return false;
+    if (node.type === "Identifier") return node.name === key;
+    const mn = memberName(node);
+    return !!mn && (mn === key || mn.startsWith(`${key}.`));
+  };
+  const leadingDashRegex = (node: any) =>
+    node?.type === "Literal" && node.regex && /^\^?\\?-/.test(String(node.regex.pattern));
+  let guarded = false;
+  walk.simple(fn as any, {
+    IfStatement(n: any) {
+      if (!bounces(n.consequent)) return;
+      walk.simple(n.test as any, {
+        CallExpression(c: any) {
+          const p = c.callee?.property?.name;
+          if (p === "startsWith" && refsKey(c.callee?.object) && c.arguments?.[0]?.type === "Literal" && String(c.arguments[0].value).startsWith("-")) guarded = true;
+          if (p === "test" && leadingDashRegex(c.callee?.object) && (c.arguments ?? []).some(refsKey)) guarded = true;
+          if (p === "match" && refsKey(c.callee?.object) && (c.arguments ?? []).some(leadingDashRegex)) guarded = true;
+        },
+        BinaryExpression(b: any) {
+          if (b.operator !== "===" && b.operator !== "==") return;
+          const isDash = (x: any) => x?.type === "Literal" && x.value === "-";
+          const firstChar = (x: any) =>
+            (x?.type === "MemberExpression" && x.computed && x.property?.type === "Literal" && x.property.value === 0 && refsKey(x.object)) ||
+            (x?.type === "CallExpression" && x.callee?.property?.name === "charAt" && refsKey(x.callee?.object));
+          if ((firstChar(b.left) && isDash(b.right)) || (firstChar(b.right) && isDash(b.left))) guarded = true;
+        },
+      });
+    },
+  });
+  return guarded;
+}
+
 /** Names CONTENT-validated by a bouncer guard: `if (!isApifyApiUri(uri)) throw`, `if (!x.startsWith(B))
  *  return`, `if (RE.test(x)) throw`, `if (!allow.has(host)) throw`. A bare presence/null check does NOT
  *  count (clearing it would miss real injection). Flow-insensitive, like the sanitizer-wrapper handling. */
@@ -501,6 +615,31 @@ function resolveCall(callee: Node, idx: Map<string, IndexedFn[]>): IndexedFn | n
 const CP_METHOD = /^(exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)$/;
 const CP_BARE = /^(exec|execSync|execFile|execFileSync|spawn|spawnSync|execa|execaSync|execaCommand|execaCommandSync|\$)$/;
 const CP_OBJ = /(^|\.)(cp|childProcess|child_process|execa|shell|shelljs|sh|zx)$/i;
+// Argument/flag injection (CWE-88): a FIXED dangerous CLI in argv form with a tainted value in a later
+// arg slot and no `--` end-of-options sentinel before it parses a `-`-prefixed value as an OPTION
+// (file-write/exec/config flags), not data. Mirrors py/mcpscan.py Rule A. ffmpeg intentionally excluded.
+const DANGEROUS_CLI = new Set(["git", "tar", "curl", "rsync", "find"]);
+// ARGV-form child_process sinks: arg0 is a fixed program, arg1 a separate args array, NO shell. Only
+// these take an argv array (so arg-injection applies). exec/execSync/execaCommand*/`$` are SHELL-form
+// (arg0 is a command string; a 2nd arg is options, not argv) -> cmd-injection, never arg-injection.
+const CP_ARGV_FORM = /^(execFile|execFileSync|spawn|spawnSync|fork|execa|execaSync)$/;
+// Unsafe deserializers (CWE-502): node-serialize.unserialize (CVE-2017-5941) and funcster
+// .deepDeserialize reconstruct arbitrary objects and execute embedded function bodies = RCE.
+const DESER_METHOD = /^(unserialize|deepDeserialize)$/;
+// The deser sink fires only when the callee/receiver resolves to one of THESE modules (origin-gated),
+// never on a name match alone — so a project-local `function unserialize` or a safe `php-serialize`
+// import is not a false RCE. node-serialize revives function bodies (CVE-2017-5941); funcster/cryo too.
+const DESER_RISKY_MOD = /^(node-serialize|node_serialize|funcster|cryo)$/i;
+// SSTI (CWE-1336): template engines that compile a template string into executable JS. Origin-gated:
+// the call fires only when the receiver (or the bare, destructured-imported callee) resolves to one of
+// THESE modules — so a local `const _ = {template}` or an unrelated `.render` never matches, and a
+// destructured `import { compile } from "handlebars"` DOES. Each engine's RCE-capable compile methods:
+const TPL_MODULES: Array<{ mod: RegExp; engine: string; methods: Set<string> }> = [
+  { mod: /^(lodash|lodash\.template|underscore)$/i, engine: "lodash", methods: new Set(["template"]) },
+  { mod: /^(handlebars|hbs|express-handlebars)$/i, engine: "handlebars", methods: new Set(["compile", "precompile"]) },
+  { mod: /^ejs$/i, engine: "ejs", methods: new Set(["render", "compile"]) },
+  { mod: /^(pug|jade)$/i, engine: "pug", methods: new Set(["render", "compile"]) },
+];
 const FS_METHOD = /^(readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|open|openSync|readdir|readdirSync|unlink|unlinkSync|rm|rmSync|stat|statSync|realpath|readlink|copyFile|copyFileSync)$/;
 const FS_OBJ = /(^|\.)(fs|fsp|fsPromises|promises)$/i;
 // Distinctive fs names used as a BARE call via a named import (`import { readFileSync } from "node:fs"`).
@@ -636,6 +775,9 @@ interface Ctx {
   cmdAlias: Set<string>; // local names bound to a child_process sink (promisify/aliased import)
   out: Finding[];
   label: string; // handler label for attribution
+  imports: FileImports; // per-file: local name -> module specifier (import / require), for origin-gated sinks
+  constStr: Map<string, string>; // file-level `const X = "str"` bindings (program-name resolution)
+  constArr: Map<string, Node>; // file-level `const X = [...]` array-literal bindings (argv resolution)
 }
 
 /** Analyze one function with a taint seed; emit sinks and recurse into forwarded functions.
@@ -731,6 +873,36 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
         if (hit)
           emit("cmd-injection", "CWE-78", "HIGH", "Tool input reaches a shell/command execution sink",
             `Attacker-influenced MCP input flows into \`${full || bare}(...)\`. A malicious tool call can inject OS commands. Use execFile with a fixed binary + array args, never a shell string.`, n.loc?.start.line);
+        // Argument/flag injection (CWE-88) -- ARGV-FORM sinks only (execFile*/spawn*/fork/execa): arg0 is a
+        // FIXED program, arg1 the args array, no shell. A tainted element in that array with no `--` sentinel
+        // before it is parsed as a `-`-option by the dangerous CLI. Shell-form (exec/$) is cmd-injection
+        // above, not here. The program is resolved through a const/path/`.exe` (so `const GIT="git"` and
+        // `/usr/bin/git.exe` both count); the array through a const-bound local (`const argv=[...]`). A
+        // leading-dash reject-guard (`/^-/.test(x)`, `x.startsWith("-")`, `x[0]==="-"`) clears the value.
+        if (!shellOpt && !hit && CP_ARGV_FORM.test(cpName)) {
+          const prog = argvProgramName(args[0], ctx.constStr);
+          if (prog && DANGEROUS_CLI.has(prog)) {
+            const argNode = args[1];
+            const arr = argNode?.type === "ArrayExpression" ? argNode
+              : (argNode?.type === "Identifier" ? ctx.constArr.get(argNode.name) : undefined);
+            const fire = (detail: string) =>
+              emit("arg-injection", "CWE-88", "HIGH", "Tool input is an unseparated argument to a dangerous CLI", detail, n.loc?.start.line);
+            if (arr && arr.type === "ArrayExpression") {
+              let seenDoubleDash = false;
+              for (const el of (arr.elements ?? []) as Node[]) {
+                if (isDoubleDash(el, ctx.constStr)) { seenDoubleDash = true; continue; }
+                if (!seenDoubleDash && tainted(el) && !leadingDashGuarded(fn, el)) {
+                  fire(`Attacker-influenced MCP input is passed to \`${prog}\` in \`${full || bare}(...)\` with no \`--\` end-of-options separator before it, so a value starting with \`-\` is parsed as a \`${prog}\` OPTION (file-write/exec/config flags), not data — argument injection. Insert a literal \`--\` before user arguments, or reject values beginning with \`-\`.`);
+                  break;
+                }
+              }
+            } else if (argNode && tainted(argNode) && !leadingDashGuarded(fn, argNode)) {
+              // the WHOLE args array is attacker-controlled (`execFile("git", args.argv)`): strictly worse —
+              // the attacker supplies every flag, and no inline `--` can be proven present.
+              fire(`Attacker-influenced MCP input is the ENTIRE argument array of \`${prog}\` in \`${full || bare}(...)\` — the attacker supplies arbitrary \`-\`-options (e.g. \`--upload-pack=\`, \`-o\`), not just data. Build the array from fixed literals + validated values, and lead user data with a \`--\` separator.`);
+            }
+          }
+        }
       }
 
       // `eval` / `Function` are bare globals; vm's `runInContext` / `runInNewContext` / `compileFunction`
@@ -773,6 +945,39 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
       if (SQL_METHOD.test(prop) && SQL_OBJ.test(obj) && sqlInterp(args[0]) && tainted(args[0]))
         emit("sql-injection", "CWE-89", "HIGH", "Tool input is interpolated into a raw SQL query",
           `Attacker-influenced MCP input is concatenated/templated into \`${full}(...)\` instead of a parameterized query — SQL injection. Use bound parameters.`, n.loc?.start.line);
+
+      // Unsafe deserialization (CWE-502): node-serialize.unserialize (CVE-2017-5941) / funcster
+      // .deepDeserialize revive arbitrary objects + embedded function bodies = RCE. ORIGIN-GATED: the
+      // callee/receiver must resolve (via import/require) to a risky module — so a project-local
+      // `function unserialize`, a safe `php-serialize` import, or a local `{ unserialize }` object is NOT
+      // a false RCE. A require-bound alias (`const ns = require("node-serialize")`) is covered for free.
+      // Origin resolution is the gate, so the receiver NAME is not constrained: `ns.unserialize` where
+      // `const ns = require("node-serialize")` fires via `ns`'s binding, not a name regex.
+      const deserRoot = DESER_METHOD.test(bare) ? bare
+        : DESER_METHOD.test(prop) ? obj.split(".")[0] : "";
+      const deserMod = deserRoot ? ctx.imports.byName.get(deserRoot) : undefined;
+      if (deserRoot && deserMod && DESER_RISKY_MOD.test(deserMod) && tainted(args[0]))
+        emit("deserialization", "CWE-502", "HIGH", "Tool input is deserialized with an unsafe loader",
+          `Attacker-influenced MCP input flows into \`${full || bare}(...)\` — an unsafe deserializer (\`${deserMod}\`) that reconstructs arbitrary objects and runs embedded function bodies: remote code execution. Parse with \`JSON.parse\`, never a function-reviving deserializer.`, n.loc?.start.line);
+
+      // SSTI (CWE-1336): a tainted TEMPLATE BODY (arg0) compiled/rendered by a JS template engine that
+      // runs arbitrary JS. ORIGIN-GATED on the engine module: the receiver (`_.template`, `ejs.render`) OR
+      // a bare destructured-imported callee (`import { compile } from "handlebars"; compile(x)`) must
+      // resolve to lodash/handlebars/ejs/pug, and the method must be that engine's compile method. This
+      // kills the local-`_`-object FP and covers the dominant named-import ESM style. A CONSTANT template
+      // with user data in the DATA arg (arg1) is the designed-safe use and is NOT flagged (arg0 untainted).
+      const tplEngineOf = (name: string) => {
+        const m = name ? ctx.imports.byName.get(name) : undefined;
+        return m ? TPL_MODULES.find((t) => t.mod.test(m)) : undefined;
+      };
+      const tplReceiver = tplEngineOf(obj.split(".")[0]); // member form: `_.template`, `Handlebars.compile`
+      const tplBare = bare ? tplEngineOf(bare) : undefined; // destructured form: `compile(x)` from handlebars
+      const isTemplateSink =
+        (!!tplReceiver && !!prop && tplReceiver.methods.has(prop)) ||
+        (!!tplBare && tplBare.methods.has(bare));
+      if (isTemplateSink && tainted(args[0]))
+        emit("ssti", "CWE-1336", "HIGH", "Tool input is used as a template body (SSTI)",
+          `Attacker-influenced MCP input is the TEMPLATE compiled by \`${full || bare}(...)\`, not template data — a crafted template executes arbitrary JavaScript (server-side template injection). Keep the template a trusted constant and pass user data only as the data/context argument.`, n.loc?.start.line);
 
       // prototype pollution (CWE-1321): attacker data into a recursive deep-merge / nested-set.
       // `.merge(...)` on a VCS-service-shaped receiver (simple-git / nodegit / isomorphic-git /
@@ -887,8 +1092,10 @@ export function scanProject(files: Array<{ file: string; source: string }>): Fin
   out.push(...scanUnbounded(mcpParsed)); // transport-level unbounded body / JSON-RPC batch (CWE-770)
   for (const { file, source, ast } of parsed) {
     if (!isMcpFile(source)) continue;
+    const imports = collectImports(ast); // origin-gated sinks (deser / SSTI): callee -> module specifier
+    const { str: constStr, arr: constArr } = collectConstBindings(ast); // arg-injection program/argv resolution
     for (const h of findHandlers(ast)) {
-      const ctx: Ctx = { idx, cmdAlias, out, label: `${h.kind} "${h.label}"` };
+      const ctx: Ctx = { idx, cmdAlias, out, label: `${h.kind} "${h.label}"`, imports, constStr, constArr };
       // tool-poisoning: injection text / invisible unicode in the registration metadata
       for (const s of h.metaStrings) {
         if (INVISIBLE.test(s)) { out.push(poison(file, h, `contains zero-width / bidi / unicode-tag characters — a channel for instructions the human reviewer can't see but the model reads (tool poisoning / rug-pull).`)); break; }

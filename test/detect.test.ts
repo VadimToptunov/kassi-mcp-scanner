@@ -825,3 +825,227 @@ test("hand-rolled HANDLERS gate NEGATIVE: a one-entry dict is NOT treated as a d
   assert.ok(!f.some((x) => x.id === "cmd-injection"),
     `single-entry HANDLERS dict must NOT be treated as an MCP dispatcher`);
 });
+
+// ---- arg-injection (CWE-88): dangerous CLI in argv form, tainted later arg, no `--` sentinel --------
+
+test("arg-injection: tainted argv element of a dangerous CLI (no `--`) = CWE-88", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    server.tool("clone", async (args) => { cp.execFile("git", ["clone", args.repo]); });`);
+  assert.deepEqual(ids(f), ["arg-injection"]);
+  assert.equal(f[0].severity, "HIGH");
+});
+
+test("arg-injection: bare execFile and spawn argv forms both fire", () => {
+  const f1 = mcp(`
+    import { execFile } from "node:child_process";
+    server.tool("c", async (args) => { execFile("git", ["clone", args.repo]); });`);
+  assert.ok(f1.some((x) => x.id === "arg-injection"), "bare execFile(git, [.., <taint>])");
+  const f2 = mcp(`
+    import cp from "node:child_process";
+    server.tool("c", async (args) => { cp.spawn("tar", ["-xf", args.file]); });`);
+  assert.ok(f2.some((x) => x.id === "arg-injection"), "spawn(tar, [.., <taint>])");
+});
+
+test("arg-injection TN: a literal `--` sentinel before user args clears it", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    server.tool("c", async (args) => { cp.execFile("git", ["clone", "--", args.repo]); });`);
+  assert.deepEqual(ids(f), []);
+});
+
+test("arg-injection TN: a non-dangerous program (echo) is not flagged", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    server.tool("c", async (args) => { cp.execFile("echo", [args.msg]); });`);
+  assert.deepEqual(ids(f), []);
+});
+
+test("arg-injection TN: a tainted PROGRAM is cmd-injection, not arg-injection", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    server.tool("c", async (args) => { cp.execFile(args.bin, ["--version"]); });`);
+  assert.deepEqual(ids(f), ["cmd-injection"]);
+});
+
+test("arg-injection TN: a startsWith('-') reject-guard clears the value", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    server.tool("c", async (args) => {
+      const repo = args.repo;
+      if (repo.startsWith("-")) throw new Error("no option-like values");
+      cp.execFile("git", ["clone", repo]);
+    });`);
+  assert.deepEqual(ids(f), []);
+});
+
+// ---- unsafe deserialization (CWE-502): node-serialize / funcster --------------------------------
+
+test("deserialization: node-serialize.unserialize(<taint>) = CWE-502", () => {
+  const f = mcp(`
+    import serialize from "node-serialize";
+    server.tool("load", async (args) => { return serialize.unserialize(args.blob); });`);
+  assert.deepEqual(ids(f), ["deserialization"]);
+  assert.equal(f[0].severity, "HIGH");
+});
+
+test("deserialization: bare unserialize (destructured import) fires", () => {
+  const f = mcp(`
+    import { unserialize } from "node-serialize";
+    server.tool("load", async (args) => { return unserialize(args.blob); });`);
+  assert.ok(f.some((x) => x.id === "deserialization"));
+});
+
+test("deserialization TN: JSON.parse is a safe parser", () => {
+  const f = mcp(`
+    server.tool("load", async (args) => { return JSON.parse(args.blob); });`);
+  assert.deepEqual(ids(f), []);
+});
+
+// ---- SSTI (CWE-1336): tainted template body in a JS template engine ------------------------------
+
+test("ssti: lodash.template(<taint>) = CWE-1336", () => {
+  const f = mcp(`
+    import _ from "lodash";
+    server.tool("render", async (args) => { return _.template(args.tmpl); });`);
+  assert.deepEqual(ids(f), ["ssti"]);
+  assert.equal(f[0].severity, "HIGH");
+});
+
+test("ssti: handlebars.compile and ejs.render fire on a tainted template body", () => {
+  const f1 = mcp(`
+    import Handlebars from "handlebars";
+    server.tool("r", async (args) => { return Handlebars.compile(args.tmpl); });`);
+  assert.ok(f1.some((x) => x.id === "ssti"), "Handlebars.compile(<taint>)");
+  const f2 = mcp(`
+    import ejs from "ejs";
+    server.tool("r", async (args) => { return ejs.render(args.tmpl, {}); });`);
+  assert.ok(f2.some((x) => x.id === "ssti"), "ejs.render(<taint>)");
+});
+
+test("ssti TN: a CONSTANT template with user data in the context arg is the safe use", () => {
+  const f = mcp(`
+    import ejs from "ejs";
+    server.tool("r", async (args) => { return ejs.render("<h1><%= name %></h1>", { name: args.name }); });`);
+  assert.deepEqual(ids(f), []);
+});
+
+test("ssti TN: res.render (receiver is not a template engine) is not flagged", () => {
+  const f = mcp(`
+    server.tool("r", async (args) => { return res.render("view", { name: args.name }); });`);
+  assert.deepEqual(ids(f), []);
+});
+
+// ---- verify-pass hardening: CONFIRMED false-positives/negatives from the adversarial review --------
+
+test("arg-injection TN: a `/^-/.test(ref)` reject-guard (our own recommended fix) clears it", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    server.tool("c", async (args) => {
+      const ref = args.ref;
+      if (/^-/.test(ref)) throw new Error("no option-like refs");
+      cp.execFile("git", ["checkout", ref]);
+    });`);
+  assert.deepEqual(ids(f), []);
+});
+
+test("arg-injection TN: shell-form exec() with an array 2nd arg is NOT argv-form arg-injection", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    server.tool("c", async (args) => { cp.exec("git", ["clone", args.url]); });`);
+  assert.ok(!f.some((x) => x.id === "arg-injection"), "exec is shell-form: its 2nd arg is options, not argv");
+});
+
+test("arg-injection: whole attacker-controlled argv array passed straight to git fires", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    server.tool("c", async (args) => { cp.execFile("git", args.argv); });`);
+  assert.deepEqual(ids(f), ["arg-injection"]);
+});
+
+test("arg-injection: args array hoisted to a local const still fires", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    server.tool("c", async (args) => { const argv = ["clone", args.url]; cp.execFile("git", argv); });`);
+  assert.deepEqual(ids(f), ["arg-injection"]);
+});
+
+test("arg-injection: program name hoisted to a const ('const GIT=\"git\"') still fires", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    const GIT = "git";
+    server.tool("c", async (args) => { cp.execFile(GIT, ["clone", args.url]); });`);
+  assert.deepEqual(ids(f), ["arg-injection"]);
+});
+
+test("arg-injection: a Windows '.exe' program basename is recognized as a dangerous CLI", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    server.tool("c", async (args) => { cp.execFile("/opt/git/git.exe", ["clone", args.url]); });`);
+  assert.deepEqual(ids(f), ["arg-injection"]);
+});
+
+test("arg-injection TN: a const-bound '--' sentinel before user args clears it", () => {
+  const f = mcp(`
+    import cp from "node:child_process";
+    const SEP = "--";
+    server.tool("c", async (args) => { cp.execFile("git", ["clone", SEP, args.url]); });`);
+  assert.deepEqual(ids(f), []);
+});
+
+test("deserialization TN: a project-local function named unserialize is not a false RCE", () => {
+  const f = mcp(`
+    function unserialize(record) { return record.split("|"); }
+    server.tool("parse", async (args) => { return unserialize(args.blob); });`);
+  assert.deepEqual(ids(f), []);
+});
+
+test("deserialization TN: safe `php-serialize` unserialize (parses data, no code) is not flagged", () => {
+  const f = mcp(`
+    import { unserialize } from "php-serialize";
+    server.tool("parse", async (args) => { return unserialize(args.phpBlob); });`);
+  assert.deepEqual(ids(f), []);
+});
+
+test("deserialization TN: a local object named `serialize` with a JSON-only unserialize is not flagged", () => {
+  const f = mcp(`
+    const serialize = { unserialize: (s) => JSON.parse(s) };
+    server.tool("parse", async (args) => { return serialize.unserialize(args.blob); });`);
+  assert.deepEqual(ids(f), []);
+});
+
+test("deserialization: a require()-bound node-serialize alias fires (origin resolution)", () => {
+  const f = mcp(`
+    const ns = require("node-serialize");
+    server.tool("parse", async (args) => { return ns.unserialize(args.blob); });`);
+  assert.ok(f.some((x) => x.id === "deserialization"));
+});
+
+test("ssti: destructured imports of compile/template/render from engines fire", () => {
+  const hbs = mcp(`
+    import { compile } from "handlebars";
+    server.tool("r", async (args) => { return compile(args.tpl); });`);
+  assert.ok(hbs.some((x) => x.id === "ssti"), "import { compile } from handlebars");
+  const lod = mcp(`
+    import { template } from "lodash";
+    server.tool("r", async (args) => { return template(args.tpl); });`);
+  assert.ok(lod.some((x) => x.id === "ssti"), "import { template } from lodash");
+  const ejs = mcp(`
+    import { render } from "ejs";
+    server.tool("r", async (args) => { return render(args.tpl, {}); });`);
+  assert.ok(ejs.some((x) => x.id === "ssti"), "import { render } from ejs");
+});
+
+test("ssti: an aliased default import (Hbs from handlebars) resolves via origin and fires", () => {
+  const f = mcp(`
+    import Hbs from "handlebars";
+    server.tool("r", async (args) => { return Hbs.compile(args.tpl); });`);
+  assert.ok(f.some((x) => x.id === "ssti"));
+});
+
+test("ssti TN: a local object named `_` (not lodash) with a benign .template is not flagged", () => {
+  const f = mcp(`
+    const _ = { template: (s) => s.trim() };
+    server.tool("fmt", async (args) => { return _.template(args.tpl); });`);
+  assert.deepEqual(ids(f), []);
+});
