@@ -490,6 +490,30 @@ def resolve_call(callee, idx, caller_class=None):
 
 # ---- sinks -----------------------------------------------------------------
 
+def build_imports(tree):
+    """Per-module import facts for name resolution and library-presence gating:
+      - roots: set of imported top-level module names (`import a.b`/`from a.b import c` -> "a"); used to gate
+        bare-method sinks on the real library being present (a stray `.load_model()`/`.load_local()` on an
+        unrelated class is not a Keras/FAISS RCE).
+      - alias: local bound name -> fully-qualified dotted path (`import numpy as np` -> np:"numpy";
+        `from jinja2 import Template` -> Template:"jinja2.Template"), so a bare call can be resolved to the
+        module it actually came from (catches `from jinja2 import Template; Template(x)`)."""
+    roots, alias = set(), {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                root = a.name.split(".")[0]
+                roots.add(root)
+                alias[a.asname or root] = a.name if a.asname else root
+        elif isinstance(n, ast.ImportFrom):
+            if n.module and n.level == 0:
+                roots.add(n.module.split(".")[0])
+                for a in n.names:
+                    if a.name != "*":
+                        alias[a.asname or a.name] = f"{n.module}.{a.name}"
+    return {"roots": roots, "alias": alias}
+
+
 CMD = re.compile(r"(?:^|\.)(system|popen|getoutput|getstatusoutput|create_subprocess_shell|create_subprocess_exec)$|(?:^|\.)(run|call|check_output|check_call|Popen)$")
 CMD_OBJ = re.compile(r"subprocess|^os$|\bos\.|commands|^sh$|\bsh\.|pexpect")
 NET = re.compile(r"(?:^|\.)(get|post|put|patch|delete|request|urlopen|Request|send)$")
@@ -498,9 +522,93 @@ SQL = re.compile(r"(?:^|\.)(execute|executemany|executescript|text)$")
 DESER = re.compile(r"(?:^|\.)(loads?|load)$")
 DESER_OBJ = re.compile(r"pickle|cpickle|_pickle|dill|marshal|jsonpickle|shelve")
 
+# Argument/flag injection (CWE-88): CLIs where a tainted value in an argv ELEMENT (not the program,
+# no shell) can be smuggled as a malicious OPTION because the value is parsed before an end-of-options
+# `--` — e.g. `git clone --upload-pack=…` / git `--output=` (mcp-server-git CVE-2025-68144/68143/68145),
+# tar `--checkpoint-action=exec=…`, curl `-o/--config/-K`, rsync `-e`, find `-newer…/-fprintf`. This
+# DELIBERATELY overrides the "argv form = safe" rule, but ONLY for this set and ONLY when no `--`
+# sentinel precedes the tainted slot (and the value is not `!startswith('-')`-guarded, which the taint
+# engine already clears). ffmpeg is INTENTIONALLY EXCLUDED here: it would flip the existing deliberate
+# "vfx/pandoc" argv-FP test — flipping that TN is the tool owner's precision/recall call, not this rule's.
+DANGEROUS_CLI = {"git", "tar", "curl", "rsync", "find"}
+
+
+def _const_str(node):
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _prog_basename(node):
+    """Basename of a constant program path (`/usr/bin/git` -> `git`); None if the program isn't a literal."""
+    s = _const_str(node)
+    return s.replace("\\", "/").rsplit("/", 1)[-1] if s is not None else None
+
+
+def _kwarg(call, key):
+    """The AST value node of keyword `key` in a call, or None if absent."""
+    for kw in getattr(call, "keywords", []):
+        if kw.arg == key:
+            return kw.value
+    return None
+
+
+def _is_true(node):
+    return isinstance(node, ast.Constant) and node.value is True
+
+
+def _is_false(node):
+    return isinstance(node, ast.Constant) and node.value is False
+
 
 def taint_arg(args, taint):
     return any(refs_taint(a, taint) for a in args)
+
+
+def taint_call(call, taint):
+    """Tainted value in ANY positional OR keyword argument of a call. Positional-only `taint_arg` misses
+    the keyword form of a sink (`joblib.load(filename=path)`, `np.load(file=path, allow_pickle=True)`)."""
+    return taint_arg(call.args, taint) or any(refs_taint(kw.value, taint) for kw in call.keywords)
+
+
+def _leading_dash_guarded(fn, taint):
+    """Tainted names a leading-dash REJECT guard clears (`if x[0] == '-': raise`, `if x[0] in ('-','/'): return`).
+    Arg-injection-specific and kept LOCAL: the shared taint engine already clears the `x.startswith('-')`
+    form, but the first-character subscript comparison was unmodelled and produced a false positive on a
+    correctly-guarded `git clone <repo>`. Only credited for CWE-88 (a first-char check is not a general sink
+    guard), so it is intentionally NOT folded into `_validated_in`/`taint_of`."""
+    guarded = set()
+
+    def _dash_const(x):
+        return isinstance(x, ast.Constant) and isinstance(x.value, str) and x.value[:1] == "-"
+
+    def _first_char_sub(s):
+        # True ONLY for a subscript that reads the first character: x[0], x[:1], x[0:1].
+        # x[1], x[1:], x[-1], x[2:] do NOT prove "doesn't start with '-'" and must not clear taint.
+        sl = s.slice
+        if isinstance(sl, ast.Constant) and sl.value == 0:
+            return True
+        if isinstance(sl, ast.Slice) and sl.step is None:
+            lo_ok = sl.lower is None or (isinstance(sl.lower, ast.Constant) and sl.lower.value == 0)
+            hi_ok = isinstance(sl.upper, ast.Constant) and sl.upper.value == 1
+            return lo_ok and hi_ok
+        return False
+
+    for n in ast.walk(fn):
+        if not (isinstance(n, ast.If) and _body_bounces(n.body)):
+            continue
+        for sub in ast.walk(n.test):
+            if not isinstance(sub, ast.Compare):
+                continue
+            sides = [sub.left, *sub.comparators]
+            has_dash = any(_dash_const(s) for s in sides) or any(
+                isinstance(s, (ast.Tuple, ast.List)) and any(_dash_const(e) for e in s.elts) for s in sides)
+            if not has_dash:
+                continue
+            for s in sides:
+                if isinstance(s, ast.Subscript) and _first_char_sub(s):
+                    base = s.value
+                    if isinstance(base, ast.Name) and base.id in taint:
+                        guarded.add(base.id)
+    return guarded
 
 
 def has_shell_true(call):
@@ -532,11 +640,25 @@ def analyze_fn(fn, seed, file, ctx, depth, visited, via, sql_seed=None):
     out = ctx["out"]
     idx = ctx["idx"]
     caller_class = idx.get("__class_of__", {}).get(id(fn))
+    imports = idx.get("__imports__", {}).get(file) or {"roots": set(), "alias": {}}
+
+    def lib_imported(*libs):
+        return any(l in imports["roots"] for l in libs)
+
+    def qualify(nm):
+        """Expand a call's dotted name through this file's import aliases: `np.load` -> `numpy.load`,
+        bare `Template` (from `from jinja2 import Template`) -> `jinja2.Template`. Unknown heads pass through."""
+        if not nm:
+            return nm
+        head, _, rest = nm.partition(".")
+        base = imports["alias"].get(head)
+        return (base + ("." + rest if rest else "")) if base else nm
     # SSRF-specific taint: drop names a COMPLETE private-net guard protects, re-add names only an
     # INCOMPLETE (bypassable) guard "cleared". Other sinks keep the generic guard-cleared `taint`.
     ssrf_safe, ssrf_weak = ssrf_guard_sets(fn, seed, idx)
     ssrf_taint = (taint - ssrf_safe) | ssrf_weak
     sql_built = sql_built_from_taint(fn, taint)
+    dash_guarded = _leading_dash_guarded(fn, taint)  # names an `if x[0]=='-': raise` reject-guard clears (CWE-88)
     # Params the caller passed a raw-SQL-interpolated expression to carry the same "built-from-taint"
     # status through the forward (e.g. handle_call_tool -> db._execute_query -> cursor.execute(query)).
     if sql_seed:
@@ -569,6 +691,27 @@ def analyze_fn(fn, seed, file, ctx, depth, visited, via, sql_seed=None):
                     if isinstance(prog, (ast.List, ast.Tuple)) and prog.elts and refs_taint(prog.elts[0], taint):
                         emit("cmd-injection", "CWE-78", "HIGH", "Tool input chooses the program executed",
                              f"Attacker-influenced MCP input is the PROGRAM in `{name}(...)` (argv form) — it runs an arbitrary binary. Pin the program; pass user data only as fixed-position arguments.", n.lineno)
+                    elif isinstance(prog, (ast.List, ast.Tuple)) and prog.elts and _prog_basename(prog.elts[0]) in DANGEROUS_CLI:
+                        # NEW Rule A -- argument/flag injection (CWE-88). Program is a FIXED dangerous CLI,
+                        # but a tainted value sits in a later argv slot with NO `--` end-of-options sentinel
+                        # before it, so a value beginning with `-` is parsed as an OPTION (not data): e.g.
+                        # git `--upload-pack=`/`--output=` (mcp-server-git CVE-2025-68144/68143/68145),
+                        # tar `--checkpoint-action=exec=`, curl `-o/-K`, rsync `-e`, find `-fprintf`. Shell
+                        # metachars are inert in argv form, but flags are not. A literal `--` before the
+                        # tainted slot suppresses it; a `!startswith('-')` guard already clears the value.
+                        base = _prog_basename(prog.elts[0])
+                        seen_ddash = False
+                        for el in prog.elts[1:]:
+                            if _const_str(el) == "--":
+                                seen_ddash = True
+                                continue
+                            # Clear ONLY a bare guarded Name used verbatim; a transformed expression of it
+                            # (`repo.strip()`, `repo[1:]`) is a DIFFERENT string the leading-dash check never vetted.
+                            el_dash_cleared = isinstance(el, ast.Name) and el.id in dash_guarded
+                            if not seen_ddash and refs_taint(el, taint) and not el_dash_cleared:
+                                emit("arg-injection", "CWE-88", "HIGH", "Tool input is an unseparated argument to a dangerous CLI",
+                                     f"Attacker-influenced MCP input is passed to `{base}` in `{name}(...)` with no `--` end-of-options separator before it, so a value starting with `-` is parsed as a `{base}` OPTION (file-write/exec/config flags), not data — argument injection. Insert a literal `--` before user arguments, or reject values beginning with `-`.", n.lineno)
+                                break
 
             if last in ("eval", "exec", "compile") and not name.count(".") and taint_arg(args, taint):
                 emit("code-exec", "CWE-94", "HIGH", "Tool input reaches a code-execution sink",
@@ -595,14 +738,82 @@ def analyze_fn(fn, seed, file, ctx, depth, visited, via, sql_seed=None):
                 emit("sql-injection", "CWE-89", "HIGH", "Tool input is interpolated into a raw SQL query",
                      f"Attacker-influenced MCP input is f-string/%/+ interpolated into `{name}(...)` instead of bound parameters — SQL injection.", n.lineno)
 
-            if DESER.search(name) and DESER_OBJ.search(name) and taint_arg(args, taint):
+            if DESER.search(name) and DESER_OBJ.search(name) and taint_call(n, taint):
                 emit("deserialization", "CWE-502", "HIGH", "Tool input is deserialized with an unsafe loader",
                      f"Attacker-influenced MCP input flows into `{name}(...)` (pickle/dill/marshal) — deserializing untrusted data is arbitrary code execution.", n.lineno)
-            if name.endswith("yaml.load") and taint_arg(args, taint):
+            qn_jp = qualify(name)
+            if "jsonpickle" in qn_jp.split(".") and qn_jp.rsplit(".", 1)[-1] in ("decode", "restore") and taint_call(n, taint):
+                emit("deserialization", "CWE-502", "HIGH", "Tool input is deserialized with an unsafe loader",
+                     f"Attacker-influenced MCP input flows into `{name}(...)` — jsonpickle reconstructs arbitrary Python objects from the payload's type tags (code execution), not plain JSON; `decode` and `Unpickler.restore` are the same unsafe path. Use `json.loads`.", n.lineno)
+            if name.endswith("yaml.load") and taint_call(n, taint):
                 safe = any(kw.arg == "Loader" and dotted(kw.value).endswith(("SafeLoader", "CSafeLoader")) for kw in n.keywords)
                 if not safe:
                     emit("deserialization", "CWE-502", "HIGH", "Tool input is parsed with unsafe yaml.load",
                          "Attacker-influenced MCP input goes to `yaml.load(...)` without SafeLoader — can execute arbitrary Python. Use `yaml.safe_load`.", n.lineno)
+
+            # Class-5 ML model-file deserialization (OWASP LLM03 supply-chain, CWE-502): loaders that can
+            # EXECUTE code when the loaded path/bytes are attacker-influenced. Gated on a tainted arg, so a
+            # constant/pinned local artifact (the dev's own choice) is never flagged. Each loader keeps its
+            # specific safe-mode guard; formats that cannot execute (safetensors / json / numpy without
+            # allow_pickle / torch weights_only) are never flagged. Anchors: CVE-2024-5998 (FAISS pickle),
+            # CVE-2025-1550/8747/9906 (Keras Lambda + safe_mode bypass).
+            if taint_call(n, taint):
+                ml = None  # (severity, detail)
+                # Resolve the callee through this file's import aliases FIRST: `from joblib import load`,
+                # `from numpy import load`, `load_model as lm` all map to their true module path. The
+                # bare-method loaders then require the QUALIFIED name to resolve UNDER the real library, so a
+                # `store.load_model()` on a local object (unresolvable) and `safetensors.torch.load_model` (the
+                # SAFE loader, resolves under safetensors) are never mislabeled as a keras/FAISS RCE.
+                qn_ml = qualify(name)
+                seg_ml = set(qn_ml.split("."))
+                qlast = qn_ml.rsplit(".", 1)[-1]  # loader method AFTER alias resolution (`lm` -> `load_model`)
+                if qn_ml.endswith("joblib.load"):
+                    ml = ("HIGH", "`joblib.load(...)` is pickle-backed — an attacker-influenced artifact is code execution. Require a pinned-hash local path or a non-pickle format.")
+                elif qn_ml.endswith("torch.load") and "safetensors" not in seg_ml:
+                    if _is_false(_kwarg(n, "weights_only")):
+                        ml = ("HIGH", "`torch.load(..., weights_only=False)` unpickles arbitrary objects — an attacker-influenced checkpoint is code execution. Drop weights_only=False (default True since torch 2.6) or use safetensors.")
+                    # bare torch.load / weights_only=True is safe-by-default on torch>=2.6 -> not flagged
+                elif qn_ml.endswith(("numpy.load", "np.load")):
+                    if _is_true(_kwarg(n, "allow_pickle")):
+                        ml = ("HIGH", "`numpy.load(..., allow_pickle=True)` unpickles arbitrary objects from an attacker-influenced .npy/.npz — code execution. Drop allow_pickle=True (default False).")
+                elif qlast == "load_model" and ({"keras", "tensorflow"} & seg_ml):
+                    if _is_true(_kwarg(n, "safe_mode")):
+                        ml = ("LOW", "Keras `load_model(...)` with safe_mode=True is only a PARTIAL guard — Lambda-layer bypasses exist (CVE-2025-1550/8747/9906). Prefer a non-executable export (SavedModel / weights-only).")
+                    else:
+                        ml = ("HIGH", "Keras `load_model(...)` runs a Lambda-layer payload from an attacker-influenced .keras/.h5 model — code execution. Set safe_mode=True (partial) and prefer a non-executable export.")
+                elif qlast == "from_pretrained" and _kwarg(n, "trust_remote_code") is not None and (_is_true(_kwarg(n, "trust_remote_code")) or refs_taint(_kwarg(n, "trust_remote_code"), taint)):
+                    ml = ("HIGH", "`from_pretrained(..., trust_remote_code=...)` executes the model repo's own Python on load — a literal True, or an attacker-influenced flag the caller can set True, is remote code execution. Set trust_remote_code=False and pin a vetted revision.")
+                elif qlast in ("deserialize_from_bytes", "load_local") and ({"faiss", "langchain", "langchain_community"} & seg_ml):
+                    ml = ("HIGH", f"FAISS `{qlast}(...)` is pickle-backed (CVE-2024-5998) — an attacker-influenced index is code execution. Require a pinned-hash local path.")
+                if ml:
+                    emit("deserialization", "CWE-502", ml[0], "Tool input selects or supplies a model loaded by an unsafe ML deserializer",
+                         f"Attacker-influenced MCP input reaches `{name}(...)`. {ml[1]}", n.lineno)
+
+            # NEW Rule B -- SSTI (CWE-1336): a tainted value is the TEMPLATE BODY (not a template VARIABLE)
+            # of a LangChain/Jinja2 template. Rendering an attacker-controlled template is attribute-traversal
+            # / code execution. The designed-safe use -- a CONSTANT template whose named variables are filled
+            # from user data -- is NOT flagged (the template arg is a literal, so it never carries taint).
+            # Anchor: CVE-2025-65106 (langchain-core PromptTemplate jinja2 attribute traversal). Sinks: Jinja2
+            # `Template(source)` / `Environment().from_string(source)` (incl. the bare `from jinja2 import
+            # Template; Template(x)` form via import-alias resolution), and LangChain `.from_template` /
+            # `PromptTemplate(template=)`. Each accepts the body positionally or by keyword.
+            tmpl_arg = None
+            qn = qualify(name)
+            # LangChain arms resolve the callee under the langchain family, so a `Widget.from_template()` on an
+            # unrelated local object is not mislabeled as SSTI. (from_string keeps a file-level jinja2 gate: its
+            # receiver is usually a local `env = Environment()`, which import-aliases cannot resolve.)
+            lc = bool({"langchain", "langchain_core", "langchain_community"} & set(qn.split(".")))
+            if last == "from_template" and lc:
+                tmpl_arg = args[0] if args else _kwarg(n, "template")
+            elif qn.endswith("jinja2.Template"):
+                tmpl_arg = args[0] if args else (_kwarg(n, "source") or _kwarg(n, "template"))
+            elif last == "from_string" and lib_imported("jinja2"):
+                tmpl_arg = args[0] if args else (_kwarg(n, "source") or _kwarg(n, "template"))
+            elif last in ("PromptTemplate", "ChatPromptTemplate") and lc:
+                tmpl_arg = _kwarg(n, "template") or (args[0] if args else None)
+            if tmpl_arg is not None and refs_taint(tmpl_arg, taint):
+                emit("ssti", "CWE-1336", "HIGH", "Tool input is used as a template body (SSTI)",
+                     f"Attacker-influenced MCP input is the TEMPLATE passed to `{name}(...)`, not a template variable — a crafted template performs attribute traversal / code execution (cf. CVE-2025-65106). Keep the template a trusted constant and pass user data only as named variables; a SandboxedEnvironment reduces but does not remove the risk.", n.lineno)
 
             # ReDoS (CWE-1333): attacker controls the regex PATTERN (first arg of re.compile/match/search/...).
             if RE_PATTERN_FUNC.match(last) and name.split(".")[0] in ("re", "regex") and args and refs_taint(args[0], taint):
@@ -834,6 +1045,7 @@ def scan_project(path):
         except SyntaxError:
             continue
     idx = build_index([(f, t) for f, t, _ in parsed])
+    idx["__imports__"] = {f: build_imports(t) for f, t, _ in parsed}  # per-file import facts for sink gating
     fastapi_mcp = any(re.search(r"fastapi[_-]?mcp|FastApiMCP", s) for _, _, s in parsed)
     autogen = any(re.search(r"\b(py)?autogen\b", s) for _, _, s in parsed)
     out = []

@@ -566,3 +566,488 @@ def grep(text: str) -> bool:
 `);
   assert.ok(!clean.some((r) => r.id === "redos"), "a fixed pattern on tool input is not ReDoS");
 });
+
+test("python arg-injection (CWE-88): tainted argv of a dangerous CLI with no `--` fires; `--`/flag-guard/non-set clear", { skip }, () => {
+  // TP -- mcp-server-git CVE-2025-68144 class: `git clone <repo>` where repo can be `--upload-pack=...`
+  const gitVuln = run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def clone(repo: str):
+    return subprocess.run(["git", "clone", repo])
+`);
+  assert.deepEqual(ids(gitVuln), ["arg-injection"], "git clone <taint> with no -- is argument injection");
+
+  // TP generalizes across the set -- tar --checkpoint-action=exec= class
+  const tarVuln = run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def extract(archive: str):
+    return subprocess.run(["tar", "xf", archive])
+`);
+  assert.deepEqual(ids(tarVuln), ["arg-injection"], "tar <taint> with no -- is argument injection");
+
+  // TN -- a literal `--` sentinel before the user value neutralizes flag injection
+  const ddash = run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def clone(repo: str):
+    return subprocess.run(["git", "clone", "--", repo])
+`);
+  assert.deepEqual(ids(ddash), [], "-- end-of-options sentinel clears arg-injection");
+
+  // TN -- a !startswith('-') bouncer clears the value via the taint engine
+  const guarded = run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def clone(repo: str):
+    if repo.startswith("-"):
+        raise ValueError("no option-like values")
+    return subprocess.run(["git", "clone", repo])
+`);
+  assert.deepEqual(ids(guarded), [], "a startswith('-') reject-guard clears arg-injection");
+
+  // TN -- a first-character subscript reject-guard (`if repo[0] == '-': raise`) also clears it
+  const dashSub = run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def clone(repo: str):
+    if repo[0] == "-":
+        raise ValueError("no option-like values")
+    return subprocess.run(["git", "clone", repo])
+`);
+  assert.deepEqual(ids(dashSub), [], "an `x[0] == '-'` reject-guard clears arg-injection");
+
+  // TP -- a WRONG-index guard (`repo[1]`, not repo[0]) does NOT vet the leading char: `repo="-o/x"` still injects
+  assert.deepEqual(ids(run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def clone(repo: str):
+    if repo[1] == "-":
+        raise ValueError("bad")
+    return subprocess.run(["git", "clone", repo])
+`)), ["arg-injection"], "a wrong-index `repo[1]` guard does not clear arg-injection");
+
+  // TP -- a SLICE guard (`repo[1:]`) is not a first-char check either
+  assert.deepEqual(ids(run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def clone(repo: str):
+    if repo[1:] == "-":
+        raise ValueError("bad")
+    return subprocess.run(["git", "clone", repo])
+`)), ["arg-injection"], "a `repo[1:]` slice guard does not clear arg-injection");
+
+  // TP -- a correct repo[0] guard, but the SINK uses a transformed value (`repo.strip()`) the guard never vetted
+  assert.deepEqual(ids(run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def clone(repo: str):
+    if repo[0] == "-":
+        raise ValueError("bad")
+    return subprocess.run(["git", "clone", repo.strip()])
+`)), ["arg-injection"], "repo[0] guard but repo.strip() at the sink is a different, unvetted string");
+
+  // TP -- correct repo[0] guard, but the sink slices off the vetted first char (`repo[1:]`)
+  assert.deepEqual(ids(run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def clone(repo: str):
+    if repo[0] == "-":
+        raise ValueError("bad")
+    return subprocess.run(["git", "clone", repo[1:]])
+`)), ["arg-injection"], "repo[0] guard but repo[1:] at the sink drops the vetted char");
+
+  // TN -- a program NOT in the dangerous-CLI set keeps the existing argv-is-safe behaviour (no FP)
+  const echo = run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def say(msg: str):
+    return subprocess.run(["echo", msg])
+`);
+  assert.deepEqual(ids(echo), [], "echo is not a dangerous CLI -> argv form stays safe");
+
+  // Preserve existing behaviour: a tainted PROGRAM (argv[0]) is still cmd-injection, not arg-injection
+  const progTaint = run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def run_it(prog: str):
+    return subprocess.run([prog, "status"])
+`);
+  assert.deepEqual(ids(progTaint), ["cmd-injection"], "attacker-chosen program is still cmd-injection");
+
+  // ffmpeg deliberately EXCLUDED from the set -> the pre-existing vfx/pandoc argv-FP TN stays clean
+  const ffmpeg = run(`
+from mcp.server.fastmcp import FastMCP
+import subprocess
+mcp = FastMCP("x")
+@mcp.tool()
+def transcode(infile: str, outfile: str):
+    return subprocess.run(["ffmpeg", "-i", infile, outfile])
+`);
+  assert.deepEqual(ids(ffmpeg), [], "ffmpeg excluded from DANGEROUS_CLI preserves the existing argv-FP TN");
+});
+
+test("python ML model-file deserialization (CWE-502, class 5): unsafe loaders fire on a tainted arg; safe formats/guards clear", { skip }, () => {
+  const run1 = (body: string) => ids(run(`
+from mcp.server.fastmcp import FastMCP
+mcp = FastMCP("x")
+${body}
+`));
+
+  // --- TP: loaders that execute code when the loaded path/bytes are attacker-influenced ---
+  assert.deepEqual(run1(`
+import joblib
+@mcp.tool()
+def load(path: str):
+    return joblib.load(path)
+`), ["deserialization"], "joblib.load(<taint>) is pickle-backed");
+
+  assert.deepEqual(run1(`
+import torch
+@mcp.tool()
+def load(path: str):
+    return torch.load(path, weights_only=False)
+`), ["deserialization"], "torch.load(<taint>, weights_only=False)");
+
+  assert.deepEqual(run1(`
+import numpy as np
+@mcp.tool()
+def load(path: str):
+    return np.load(path, allow_pickle=True)
+`), ["deserialization"], "np.load(<taint>, allow_pickle=True)");
+
+  assert.deepEqual(run1(`
+from keras.models import load_model
+@mcp.tool()
+def load(path: str):
+    return load_model(path)
+`), ["deserialization"], "keras load_model(<taint>) Lambda RCE");
+
+  assert.deepEqual(run1(`
+from transformers import AutoModel
+@mcp.tool()
+def load(model_id: str):
+    return AutoModel.from_pretrained(model_id, trust_remote_code=True)
+`), ["deserialization"], "from_pretrained(<taint>, trust_remote_code=True)");
+
+  assert.deepEqual(run1(`
+from langchain_community.vectorstores import FAISS
+@mcp.tool()
+def load(path: str):
+    return FAISS.load_local(path, embeddings)
+`), ["deserialization"], "FAISS.load_local(<taint>) pickle (CVE-2024-5998)");
+
+  // TP -- the KEYWORD form of the path/bytes arg must not slip past the taint gate
+  assert.deepEqual(run1(`
+import joblib
+@mcp.tool()
+def load(path: str):
+    return joblib.load(filename=path)
+`), ["deserialization"], "joblib.load(filename=<taint>) keyword form is still caught");
+
+  assert.deepEqual(run1(`
+import numpy as np
+@mcp.tool()
+def load(path: str):
+    return np.load(file=path, allow_pickle=True)
+`), ["deserialization"], "np.load(file=<taint>, allow_pickle=True) keyword form is still caught");
+
+  // TP -- bare from-imports must resolve via the import-alias map (the sklearn serving idiom)
+  assert.deepEqual(run1(`
+from joblib import load
+@mcp.tool()
+def go(path: str):
+    return load(path)
+`), ["deserialization"], "from joblib import load; load(<taint>) resolves via import-alias");
+
+  assert.deepEqual(run1(`
+from numpy import load
+@mcp.tool()
+def go(path: str):
+    return load(path, allow_pickle=True)
+`), ["deserialization"], "from numpy import load; load(<taint>, allow_pickle=True) resolves via import-alias");
+
+  // TP -- an ALIASED keras loader (load_model as lm) must still resolve to keras
+  assert.deepEqual(run1(`
+from keras.models import load_model as lm
+@mcp.tool()
+def go(path: str):
+    return lm(path)
+`), ["deserialization"], "aliased keras load_model (as lm) resolves to keras");
+
+  // TP -- an attacker-controlled (tainted, non-literal) trust_remote_code is RCE, not just literal True
+  assert.deepEqual(run1(`
+from transformers import AutoModel
+@mcp.tool()
+def go(model_id: str, trust: bool):
+    return AutoModel.from_pretrained(model_id, trust_remote_code=trust)
+`), ["deserialization"], "tainted trust_remote_code flag is dangerous, not only literal True");
+
+  // --- TN: safe-by-default / non-executable formats and pinned guards (the spec's look-alikes) ---
+
+  // FP guard -- a bare `.load_local()` on an unrelated object (no faiss/langchain imported) is NOT a FAISS RCE
+  assert.deepEqual(run1(`
+class SessionStore:
+    def load_local(self, path):
+        return self._cache.get(path)
+@mcp.tool()
+def load(path: str):
+    return SessionStore().load_local(path)
+`), [], "bare load_local with no faiss/langchain import is not flagged (import-gated)");
+
+  // FP guard -- a bare `.load_model()` on an unrelated object (no keras/tensorflow imported) is NOT a Keras RCE
+  assert.deepEqual(run1(`
+class Cfg:
+    def load_model(self, path):
+        return path
+@mcp.tool()
+def pick(path: str):
+    return Cfg().load_model(path)
+`), [], "bare load_model with no keras/tensorflow import is not flagged");
+
+  // FP guard -- safetensors.torch.load_model is the SAFE (non-pickle) loader; even with keras imported it must NOT
+  // be mislabeled as a Keras RCE, because its qualified name resolves under safetensors, not keras
+  assert.deepEqual(run1(`
+import keras
+import safetensors.torch
+@mcp.tool()
+def load(model, path: str):
+    return safetensors.torch.load_model(model, path)
+`), [], "safetensors.torch.load_model (safe loader) is not a Keras RCE even with keras imported");
+
+  // FP guard -- an unrelated .load_model() on a local object, in a file that ALSO imports keras for another reason,
+  // does not resolve under keras -> not flagged (qualified-resolution, not file-level import co-presence)
+  assert.deepEqual(run1(`
+import keras
+class ConfigStore:
+    def load_model(self, k):
+        return self._d.get(k)
+@mcp.tool()
+def pick(k: str):
+    return ConfigStore().load_model(k)
+`), [], "unrelated ConfigStore.load_model does not resolve under keras even when keras is imported");
+
+  // FP guard -- same for an unrelated .load_local() in a file that imports langchain
+  assert.deepEqual(run1(`
+from langchain_community.vectorstores import FAISS
+class LocaleManager:
+    def load_local(self, code):
+        return self._t.get(code)
+@mcp.tool()
+def tr(code: str):
+    return LocaleManager().load_local(code)
+`), [], "unrelated LocaleManager.load_local does not resolve under faiss/langchain");
+  assert.deepEqual(run1(`
+import torch
+@mcp.tool()
+def load(path: str):
+    return torch.load(path)
+`), [], "bare torch.load is safe-by-default (weights_only=True since torch 2.6)");
+
+  assert.deepEqual(run1(`
+import torch
+@mcp.tool()
+def load(path: str):
+    return torch.load(path, weights_only=True)
+`), [], "torch.load weights_only=True is safe");
+
+  assert.deepEqual(run1(`
+import numpy as np
+@mcp.tool()
+def load(path: str):
+    return np.load(path)
+`), [], "numpy.load without allow_pickle is safe");
+
+  assert.deepEqual(run1(`
+import safetensors
+@mcp.tool()
+def load(path: str):
+    return safetensors.load(path)
+`), [], "safetensors cannot execute -> not flagged");
+
+  assert.deepEqual(run1(`
+from transformers import AutoModel
+@mcp.tool()
+def load(model_id: str):
+    return AutoModel.from_pretrained(model_id)
+`), [], "from_pretrained without trust_remote_code is safe");
+
+  assert.deepEqual(run1(`
+import joblib
+@mcp.tool()
+def load():
+    return joblib.load("/opt/models/pinned.joblib")
+`), [], "a constant pinned path is the dev's own choice, not attacker-influenced");
+
+  // safe_mode=True keras -> LOW (partial guard: Lambda bypasses exist), still reported but downgraded
+  const km = run(`
+from mcp.server.fastmcp import FastMCP
+mcp = FastMCP("x")
+from keras.models import load_model
+@mcp.tool()
+def load(path: str):
+    return load_model(path, safe_mode=True)
+`);
+  assert.deepEqual(ids(km), ["deserialization"], "keras safe_mode=True still reported (partial guard)");
+  assert.ok(km.every((r) => r.id !== "deserialization" || r.severity === "LOW"), "safe_mode=True downgrades to LOW");
+});
+
+test("python SSTI (CWE-1336, Rule B): a tainted TEMPLATE BODY fires; a constant template with user data in variables clears", { skip }, () => {
+  const t = (body: string) => ids(run(`
+from mcp.server.fastmcp import FastMCP
+mcp = FastMCP("x")
+${body}
+`));
+
+  // TP -- user controls the template body (CVE-2025-65106 class)
+  assert.deepEqual(t(`
+from langchain_core.prompts import PromptTemplate
+@mcp.tool()
+def ask(tmpl: str):
+    return PromptTemplate.from_template(tmpl)
+`), ["ssti"], "from_template(<taint>) is SSTI");
+
+  assert.deepEqual(t(`
+import jinja2
+@mcp.tool()
+def render(tmpl: str):
+    return jinja2.Template(tmpl).render(x=1)
+`), ["ssti"], "jinja2.Template(<taint>) is SSTI");
+
+  // TP -- Environment().from_string(<taint>) is the most common Jinja2 SSTI sink
+  assert.deepEqual(t(`
+from jinja2 import Environment
+@mcp.tool()
+def render(tmpl: str):
+    return Environment().from_string(tmpl).render(x=1)
+`), ["ssti"], "Environment().from_string(<taint>) is SSTI");
+
+  // TP -- the bare `from jinja2 import Template; Template(x)` form, resolved via import-alias
+  assert.deepEqual(t(`
+from jinja2 import Template
+@mcp.tool()
+def render(tmpl: str):
+    return Template(tmpl).render(x=1)
+`), ["ssti"], "bare `from jinja2 import Template; Template(<taint>)` is SSTI (import-alias)");
+
+  // TP -- the keyword form of the Jinja2 template body
+  assert.deepEqual(t(`
+import jinja2
+@mcp.tool()
+def render(tmpl: str):
+    return jinja2.Template(source=tmpl).render(x=1)
+`), ["ssti"], "jinja2.Template(source=<taint>) keyword form is SSTI");
+
+  // TN -- a `.from_string()` on something that is NOT jinja2 (no jinja2 import) is not SSTI
+  assert.deepEqual(t(`
+from dateutil.parser import parser
+@mcp.tool()
+def parse(s: str):
+    return parser().from_string(s)
+`), [], "`.from_string()` with no jinja2 import is not SSTI (import-gated)");
+
+  // TN -- `.from_template()` on an unrelated local class with NO langchain imported is not SSTI
+  assert.deepEqual(t(`
+class Widget:
+    @classmethod
+    def from_template(cls, preset):
+        return cls()
+@mcp.tool()
+def build(preset: str):
+    return Widget.from_template(preset)
+`), [], "`.from_template()` with no langchain import is not SSTI (langchain-gated)");
+
+  assert.deepEqual(t(`
+from langchain_core.prompts import PromptTemplate
+@mcp.tool()
+def ask(tmpl: str):
+    return PromptTemplate(template=tmpl, input_variables=[])
+`), ["ssti"], "PromptTemplate(template=<taint>) is SSTI");
+
+  // TN -- the DESIGNED-safe use: constant template, user data only in a named variable
+  assert.deepEqual(t(`
+from langchain_core.prompts import PromptTemplate
+@mcp.tool()
+def ask(question: str):
+    p = PromptTemplate.from_template("Answer the question: {q}")
+    return p.format(q=question)
+`), [], "constant template + user data in a variable is the designed-safe use");
+
+  // TN -- string.Template is $-substitution only, not SSTI
+  assert.deepEqual(t(`
+import string
+@mcp.tool()
+def fill(tmpl: str):
+    return string.Template(tmpl).substitute(x=1)
+`), [], "string.Template is not a jinja2/LangChain template -> not SSTI");
+});
+
+test("python jsonpickle.decode (CWE-502): tool input decoded by jsonpickle is RCE; plain json is not", { skip }, () => {
+  const d = (body: string) => ids(run(`
+from mcp.server.fastmcp import FastMCP
+mcp = FastMCP("x")
+${body}
+`));
+
+  // TP -- jsonpickle.decode reconstructs arbitrary typed objects (its primary API, not caught by loads?/load)
+  assert.deepEqual(d(`
+import jsonpickle
+@mcp.tool()
+def load(blob: str):
+    return jsonpickle.decode(blob)
+`), ["deserialization"], "jsonpickle.decode(<taint>) is unsafe deserialization");
+
+  // TP -- the bare `from jsonpickle import decode` form, resolved via import-alias
+  assert.deepEqual(d(`
+from jsonpickle import decode
+@mcp.tool()
+def load(blob: str):
+    return decode(blob)
+`), ["deserialization"], "bare `from jsonpickle import decode; decode(<taint>)` is caught (import-alias)");
+
+  // TP -- the submodule path jsonpickle.unpickler.decode is the same re-exported unsafe function
+  assert.deepEqual(d(`
+import jsonpickle.unpickler
+@mcp.tool()
+def load(blob: str):
+    return jsonpickle.unpickler.decode(blob)
+`), ["deserialization"], "jsonpickle.unpickler.decode(<taint>) is caught");
+
+  // TP -- Unpickler().restore is what decode() wraps; the inline form must fire
+  assert.deepEqual(d(`
+import jsonpickle
+@mcp.tool()
+def load(blob: str):
+    return jsonpickle.Unpickler().restore(blob)
+`), ["deserialization"], "jsonpickle.Unpickler().restore(<taint>) is caught");
+
+  // TN -- plain json.loads is a safe parser, not object reconstruction
+  assert.deepEqual(d(`
+import json
+@mcp.tool()
+def load(blob: str):
+    return json.loads(blob)
+`), [], "json.loads is a safe parser -> not flagged");
+});
