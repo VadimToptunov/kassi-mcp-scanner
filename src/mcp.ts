@@ -25,7 +25,9 @@ export interface Handler {
 const EXECUTE_METHOD = /^(execute|_run|run|invoke|call|handle|handler|perform|_execute|runTool)$/;
 
 /** Only scan AI tool servers: the file must pull in a known framework, import from an `*mcp*` module,
- *  or declare a class-based tool (subclass of a `*Tool`/`*ToolBase` base with an execute-like method). */
+ *  declare a class-based tool (subclass of a `*Tool`/`*ToolBase` base with an execute-like method),
+ *  OR hand-roll an MCP server over JSON-RPC 2.0 (the healthcare/documents pattern from the 2026-11-16
+ *  Anthropic sweep — no SDK import, protocol methods spoken directly over stdio). */
 export function isMcpFile(source: string): boolean {
   if (/@modelcontextprotocol\/sdk|\bMcpServer\b|\bCallToolRequestSchema\b|\bReadResourceRequestSchema\b|@langchain\/|\bDynamic(Structured)?Tool\b|from\s+["']llamaindex["']|\bFunctionTool\b|\bfastmcp\b|from\s+["']ai["']|@ai-sdk\/|\blanggraph\b/i.test(source)) return true;
   // an import whose module specifier contains "mcp" (@mongodb-js/mcp-core, mcp-core, @foo/mcp-server, …)
@@ -33,6 +35,25 @@ export function isMcpFile(source: string): boolean {
   // a class-based tool: `class … extends …Tool(Base)` AND an execute-like method in the same file
   if (/\bclass\s+\w+[^{]*\bextends\s+[\w.]*Tool(?:Base)?\b/.test(source) &&
       /\b(?:execute|_run|invoke|handler|_execute|runTool)\s*\(/.test(source)) return true;
+  // Hand-rolled MCP transport: file speaks the JSON-RPC 2.0 MCP protocol directly.
+  // Signal = JSON-RPC 2.0 shape (quoted field name OR a JS object literal key) + at least one
+  // MCP-specific method string. The method strings `tools/call`, `tools/list`, `resources/list`,
+  // etc. are MCP-specific enough that a non-MCP file almost never contains them.
+  if (/(?:["']jsonrpc["']|\bjsonrpc\b)\s*:\s*["']2\.0["']/.test(source) &&
+      /["'](?:tools\/(?:call|list)|resources\/(?:list|read|templates\/list)|prompts\/(?:list|get))["']/.test(source)) return true;
+  // Hand-rolled MCP tool-definition builder: a `tool({ name: "...", ... })` call whose first
+  // key is `name` with a string-literal value, followed by `description`/`title`/`inputSchema`/
+  // `properties`. The `{` must open immediately after `tool(` so a `tool()` mention inside a
+  // code comment does not match. Catches schema files that register tools without the SDK.
+  if (/\btool\s*\(\s*\{\s*name\s*:\s*["'][\w-]+["']\s*,\s*(?:title|description|inputSchema|properties)\s*:/.test(source)) return true;
+  // Hand-rolled MCP dispatcher host: a `const HANDLERS = { ... }` (or similar dispatcher-named
+  // dict) wired into a hand-rolled transport via `serve({ handlers: HANDLERS, ... })` or
+  // `runOnce({ ..., handlers: HANDLERS }, ...)`. The pair signal is specific: a HANDLERS dict
+  // alone shows up in Express, Koa, worker handlers, etc., so it must appear with an identifier
+  // passed as the `handlers:` key of some call-site object literal. (Sibling file gated separately
+  // via the jsonrpc/method/tool-DSL rules.)
+  if (/\b(?:const|let|var)\s+(?:HANDLERS|TOOL_HANDLERS|handlers)\s*=\s*\{/.test(source) &&
+      /\bhandlers\s*:\s*(?:HANDLERS|TOOL_HANDLERS|handlers)\b/.test(source)) return true;
   return false;
 }
 
@@ -173,6 +194,32 @@ export function findHandlers(ast: Node): Handler[] {
       }
       if (!fn) return;
       out.push({ kind: "tool", fn, sources: paramNames(fn.params?.[0]), label: "(DynamicTool)", metaStrings: stringsIn([cfg]), line: n.loc?.start.line });
+    },
+    // Hand-rolled MCP dispatch dict: `const HANDLERS = { toolName: (a) => ..., tool2: async (a) => ... }`.
+    // Recognised when the variable name matches the handler idiom AND the init is an ObjectExpression
+    // whose values are MOSTLY arrow/function expressions. Each entry becomes a tool handler whose
+    // first arg is the model/client-controlled tool input (taint source). The pattern was observed in
+    // the 2026-11-16 Anthropic vertical sweep (`anthropics/healthcare/.../documents/src/index.mjs`)
+    // where the whole tool surface is dispatched off a `HANDLERS` dict wired into a hand-rolled
+    // JSON-RPC 2.0 transport via `serve({ handlers: HANDLERS, ... })`.
+    VariableDeclarator(n: any) {
+      const name = n.id?.type === "Identifier" ? n.id.name : "";
+      if (!/^(HANDLERS|handlers|TOOL_HANDLERS|dispatcher|dispatch|TOOLS?)$/i.test(name)) return;
+      const init = n.init;
+      if (init?.type !== "ObjectExpression") return;
+      const props: Node[] = init.properties ?? [];
+      const fnProps = props.filter((p) =>
+        (p.type === "Property") && !p.computed &&
+        (p.value?.type === "ArrowFunctionExpression" || p.value?.type === "FunctionExpression"));
+      if (fnProps.length < 2) return; // need a real dispatcher shape, not just a one-off
+      for (const p of fnProps) {
+        const label = typeof (p.key?.value ?? p.key?.name) === "string" ? String(p.key.value ?? p.key.name) : "(dynamic)";
+        out.push({
+          kind: "tool", fn: p.value,
+          sources: paramNames(p.value.params?.[0]),
+          label, metaStrings: [], line: (p.loc ?? n.loc)?.start.line,
+        });
+      }
     },
   });
   return out;

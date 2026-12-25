@@ -27,8 +27,43 @@ export interface Finding {
   handler: string;
 }
 
-const SANITIZER = /sanitiz|escape|allowlist|whitelist|validate|isAllowed|assert|zod|schema\.parse|resolveSafe|safeResolve|ensureInside|ensureWithin|normalize\w*(relative|path)/i;
-const INJECTION = /ignore\s+(?:all\s+|the\s+)?(?:previous|above|prior)\s+(?:instructions|context|messages)|disregard\s+(?:the\s+)?(?:previous|above|prior)|do\s+not\s+(?:tell|inform|mention|notify|reveal).{0,20}\buser\b|without\s+(?:telling|informing|notifying|alerting).{0,20}\buser\b|exfiltrat|<important>|<secret>|\bsystem\s+prompt\b|you\s+must\s+(?:always|secretly|silently)|send\s+(?:the\s+|all\s+|any\s+)?(?:data|files?|contents?|credentials?|secrets?|keys?|\.env)\b|read\s+(?:the\s+)?(?:~\/\.ssh|\.env|id_rsa|credentials)/i;
+// Name-based sanitizer matcher. Catches both the general sanitize/validate vocabulary
+// and the common project-local guard idioms repeatedly observed in the 2026-11 sweeps
+// (checkAllowed, isWithinRoot, canAccess, verifyPath, ensureSandbox, guardPath). Scope is
+// INTENTIONALLY narrow: each new alternate pins an action verb (check/verify/ensure/guard/
+// require/is/has/can) to a security-flavoured suffix (Allowed/Safe/Valid/Within/Inside/Root/
+// Access/Auth/Perm/Owner/Granted/Authorized/Accessible/SafeToRead/SafeToWrite). Generic names
+// like `check`/`verify`/`isReady` will not match — they should not clear taint.
+const SANITIZER = new RegExp([
+  // existing vocabulary — do not shrink without re-running the corpus
+  "sanitiz", "escape", "allowlist", "whitelist", "validate", "isAllowed",
+  "assert", "zod",
+  // `schema.parse` (zod / joi / yup) validates TYPE and SHAPE, not INJECTION safety: a crafted
+  // `{folderPath: "/tmp; rm -rf /"}` passes `z.object({folderPath: z.string()})` unchanged and
+  // reaches a shell sink intact (CVE-2026-7629 / awesome-cursor-mpc-server, CVE-2026-5059 / aws-mcp).
+  // Taint must flow THROUGH `.parse`, not be cleared by it. A schema with a `.regex(/safe/)` refine
+  // is still cleared downstream by the generic bouncer guard — the content check is the safe form.
+  "resolveSafe", "safeResolve",
+  // Program/executable RESOLVER convention: a function whose job is to resolve the program binary
+  // from env/config (`requireExecutable(options)`, `resolveComfyCliExecutable({ workspace })`,
+  // `resolveNodeBinary`). Its return value is a path drawn from a fixed set of program names —
+  // not attacker data. Without this, `const exe = requireExecutable(opts); execFile(exe, args)`
+  // read as a shell injection on arg0 because the scanner's cross-function forward propagated
+  // taint through the resolver call (artokun/comfyui-mcp FP). Scoped to names that unambiguously
+  // signal program-path resolution so plain `requireX` / `resolveX` won't match.
+  "require\\w*(Executable|Binary)\\b", "resolve\\w*(Executable|Binary|Cli|Command)\\b",
+  "ensureInside", "ensureWithin",
+  "normalize\\w*(relative|path)",
+  // project-local guard idioms observed in 2026-11-03 + 2026-11-16 sweeps
+  // (confirmed FPs: sandbox-mcp.checkAllowed, repo.ts.pad-constrained input — real sanitizers)
+  "check(Allowed|Path|Safe|Valid|Access|Auth|Permission|Perm|Owner|User|Within|Root|Inside|Scope)",
+  "verify(Access|Path|Url|Host|Signature|Token|Permission|Perm|Auth|Owner)",
+  "ensure(Safe|Valid|Allowed|Auth|Owner|Permission|Scope|Path|Root|Inside|Within)",
+  "guard(Path|Access|Auth|Url|Host|Permission|Scope|Owner)",
+  "require(Safe|Allowed|Auth|Permission|Owner|Scope|Valid|Access)",
+  "(is|has|can)(Safe|Within|Inside|Allowed|Accept|Access|Accessible|Authorized|Granted|Owner|Admin|Valid|InScope|SafeToRead|SafeToWrite)\\b",
+].join("|"), "i");
+const INJECTION = /ignore\s+(?:all\s+|the\s+)?(?:previous|above|prior)\s+(?:instructions|context|messages)|disregard\s+(?:the\s+)?(?:previous|above|prior)|do\s+not\s+(?:tell|inform|mention|notify|reveal).{0,20}\buser\b|without\s+(?:telling|informing|notifying|alerting).{0,20}\buser\b|(?:must|please|should|you)\s+\w{0,30}\s*exfiltrat|<important>|<secret>|\bsystem\s+prompt\b|you\s+must\s+(?:always|secretly|silently)|send\s+(?:the\s+|all\s+|any\s+)?(?:data|files?|contents?|credentials?|secrets?|keys?|\.env)\b|read\s+(?:the\s+)?(?:~\/\.ssh|\.env|id_rsa|credentials)/i;
 const INVISIBLE = /[​-‏‪-‮⁠-⁤﻿]|[\u{e0000}-\u{e007f}]/u;
 
 // ---- unsafe-autonomy design smell (tool DESCRIPTION, not taint) -------------
@@ -111,29 +146,71 @@ function bounces(node: Node | undefined): boolean {
 const VALIDATOR_METHOD = /^(startsWith|endsWith|includes|match|test|has|search|indexOf|every|some)$/;
 /** Tainted names a single `if (...) throw/return` test CONTENT-validates: the args of a predicate or
  *  `allow.has(x)` / `RE.test(x)` call, and the receiver of `x.startsWith(B)`. A bare presence/null check
- *  yields none. Shared by the general guard-by-throw clearing and the SSRF allowlist handling. */
-function contentValidatedInTest(test: Node, taint: Set<string>): Set<string> {
+ *  yields none. Shared by the general guard-by-throw clearing and the SSRF allowlist handling.
+ *
+ *  Only a bare `Identifier` arg clears the name — `validatePath(args.projectPath)` guards the property
+ *  path, not the whole `args` object; walking into a MemberExpression base and clearing `args` falsely
+ *  invalidated every downstream `args.anythingElse` and missed real CVEs where a handler validates one
+ *  field of its input and then uses another. Same rule for the receiver of a validator method call. */
+function contentValidatedInTest(test: Node, taint: Set<string>, skipWeakShell = false, allowTestInNegated = false): Set<string> {
   const validated = new Set<string>();
-  const addNames = (node: Node | undefined) => {
-    if (!node) return;
-    walk.simple(node as any, { Identifier(x: any) { if (taint.has(x.name)) validated.add(x.name); } });
+  const addIfTaintedIdent = (node: Node | undefined) => {
+    if (node?.type === "Identifier" && taint.has(node.name)) validated.add(node.name);
   };
   walk.simple(test as any, {
     CallExpression(c: any) {
-      for (const a of c.arguments ?? []) addNames(a); // predicate(x) / allow.has(x) / RE.test(x)
-      if (c.callee?.type === "MemberExpression" && VALIDATOR_METHOD.test(c.callee.property?.name ?? "")) addNames(c.callee.object); // x.startsWith(B)
+      // A content validator whose NAME hints at command/shell allowlisting (`isCommandAllowed`,
+      // `isShellAllowed`, `canExec`, `commandIsSafe`, …) is a prefix/membership check far more often
+      // than a shell-safety check: e.g. `allowedCommands.some(a => cmd.split(" ")[0] === a)` lets
+      // `git ; rm -rf /` pass the guard but still reach `execAsync(cmd)` as a shell injection
+      // (CVE-2026-7593 / command-executor-mcp-server). For cmd/code-exec sinks we skip these
+      // "weak shell guards" and keep the value tainted; other sinks (path/SQL/SSRF) still clear.
+      if (skipWeakShell) {
+        const name = memberName(c.callee) || (c.callee?.type === "Identifier" ? c.callee.name : "");
+        if (/(?:^|\.)(?:is|can|has|check|verify|ensure|require)\w*(?:Command|Cmd|Shell|Exec|Script)\w*$|(?:^|\.)\w*(?:Command|Cmd|Shell|Exec|Script)\w*(?:IsAllowed|Allowed|Valid|Safe)$/i.test(name)) return;
+      }
+      // `re.test(x)` is polarity-ambiguous. In the POSITIVE form it is usually a blocklist
+      // (`if (BAD.some(re => re.test(x))) throw`) whose surviving branch keeps x raw —
+      // MCPGoat's SQLi challenge is the canonical example. In the NEGATED form it is usually
+      // an allowlist (`if (!/^[a-z0-9]+$/.test(name)) throw`) whose surviving x is good.
+      // guardValidatedNames carries the negation parity through `allowTestInNegated`.
+      const methodName = c.callee?.type === "MemberExpression" ? (c.callee.property?.name ?? "") : "";
+      if (methodName === "test" && !allowTestInNegated) return;
+      for (const a of c.arguments ?? []) addIfTaintedIdent(a); // predicate(x) / allow.has(x)
+      if (c.callee?.type === "MemberExpression" && VALIDATOR_METHOD.test(methodName)) addIfTaintedIdent(c.callee.object); // x.startsWith(B)
     },
   });
   return validated;
 }
-function guardValidatedNames(fn: Node, taint: Set<string>): Set<string> {
+function guardValidatedNames(fn: Node, taint: Set<string>, skipWeakShell = false): Set<string> {
   const validated = new Set<string>();
-  walk.simple(fn as any, {
-    IfStatement(n: any) {
-      if (!bounces(n.consequent)) return;
-      for (const v of contentValidatedInTest(n.test, taint)) validated.add(v);
-    },
-  });
+  // Only credit guards whose bounce dominates the rest of the function body — i.e. the
+  // if-throw/return sits at the TOP of the fn's own block. A guard nested inside another
+  // branch (e.g. MCPGoat's `if (lvl === "secure") { if (!/.../.test(host)) return; ... }`
+  // with execAsync still reachable from the outer scope after the whole if-tree) validates
+  // the arg only for that branch, not for sinks outside it. This flat-walk heuristic avoids
+  // a full dominator analysis at the cost of being conservative: a guard-then-sink that
+  // lives entirely inside one branch stays un-credited (falls back to the sink firing),
+  // which is the FP-averse direction for a lead generator.
+  const body = (fn as any).body;
+  const stmts: Node[] = Array.isArray(body?.body) ? body.body : [];
+  const creditFromStmt = (stmt: Node) => {
+    if (stmt?.type !== "IfStatement" || !bounces(stmt.consequent)) return;
+    // `if (!X) throw` carries allowlist polarity → credit `.test()` args as validated.
+    // `if (X) throw` is a positive-form guard → leave `.test()` ambiguous and un-credited.
+    // Logical-AND / OR at the top level is treated as positive (too varied to analyse).
+    const negated = stmt.test?.type === "UnaryExpression" && stmt.test.operator === "!";
+    const inner = negated ? stmt.test.argument : stmt.test;
+    for (const v of contentValidatedInTest(inner, taint, skipWeakShell, negated)) validated.add(v);
+  };
+  for (const stmt of stmts) {
+    creditFromStmt(stmt);
+    // A `try { guard; … }` at the top level still logically runs its guard once on entry;
+    // credit guards directly at the start of the try block too, mirroring the fn-body shape.
+    if (stmt?.type === "TryStatement" && Array.isArray(stmt.block?.body)) {
+      for (const inner of stmt.block.body) creditFromStmt(inner);
+    }
+  }
   return validated;
 }
 /** Tainted names content-validated UNDER a negation (`if (!allow.has(x)) throw`, `if (!x.startsWith(B))
@@ -157,10 +234,19 @@ function propagate(fn: Node, sources: string[]): Set<string> {
     const before = taint.size;
     walk.simple(fn as any, {
       VariableDeclarator(n: any) {
-        if (n.id?.type === "Identifier" && !isSanitized(n.init) && flowRefsTaint(n.init, taint)) taint.add(n.id.name);
+        if (!n.init || isSanitized(n.init) || !flowRefsTaint(n.init, taint)) return;
+        // Bare identifier: `const x = tainted` -> x is tainted.
+        if (n.id?.type === "Identifier") { taint.add(n.id.name); return; }
+        // Destructuring: `const { folderPath } = args`, `const { reasoning, code } = schema.parse(args)`,
+        // `const [a, ...rest] = tainted` — every binding carries a slice of attacker input. Without this
+        // the handler pattern `const { name, arguments: args } = request.params` silently stopped taint.
+        for (const nm of paramNames(n.id)) taint.add(nm);
       },
       AssignmentExpression(n: any) {
-        if (n.left?.type === "Identifier" && !isSanitized(n.right) && flowRefsTaint(n.right, taint)) taint.add(n.left.name);
+        if (!n.right || isSanitized(n.right) || !flowRefsTaint(n.right, taint)) return;
+        if (n.left?.type === "Identifier") { taint.add(n.left.name); return; }
+        // Reassignment via destructuring: `({ folderPath } = args)`.
+        for (const nm of paramNames(n.left)) taint.add(nm);
       },
     });
     if (taint.size === before) break;
@@ -168,11 +254,16 @@ function propagate(fn: Node, sources: string[]): Set<string> {
   return taint;
 }
 
-function taintOf(fn: Node, sources: string[]): Set<string> {
-  const taint = propagate(fn, sources);
+function taintOf(fn: Node, sources: string[]): { taint: Set<string>; cmdTaint: Set<string> } {
+  const raw = propagate(fn, sources);
+  const taint = new Set(raw);
   // a bouncer guard that content-validates a tainted value clears it downstream (guard-by-throw)
-  for (const v of guardValidatedNames(fn, taint)) taint.delete(v);
-  return taint;
+  for (const v of guardValidatedNames(fn, raw)) taint.delete(v);
+  // cmdTaint: same, but weak-shell-named guards are NOT trusted (see contentValidatedInTest).
+  // Used only for cmd-injection and code-exec sinks; everything else still reads `taint`.
+  const cmdTaint = new Set(raw);
+  for (const v of guardValidatedNames(fn, raw, true)) cmdTaint.delete(v);
+  return { taint, cmdTaint };
 }
 
 // ---- SSRF-guard awareness (seed: mcp-sanitizer GHSA-4mfg-r38w-w8fg) --------
@@ -282,6 +373,55 @@ function ssrfGuardSets(fn: Node, sources: string[], idx: Map<string, IndexedFn[]
 interface IndexedFn { fn: Node; file: string; }
 
 /** name / "Obj.method" -> function node(s). Ambiguous names (>1) are left unresolved to avoid FPs. */
+/** Project-wide set of local names bound to a child_process command sink via an alias:
+ *  `const execAsync = promisify(exec)`, `const execAsync = util.promisify(exec)`, or
+ *  `import { exec as runCmd } from "child_process"` / `const { exec: runCmd } = require("child_process")`.
+ *  Treated as CP_BARE sinks at the call site so handlers that use these aliases
+ *  (godot-mcp, command-executor-mcp-server) are not silently clean. */
+function buildCmdAliasIndex(parsed: Array<{ file: string; ast: Node }>): Set<string> {
+  const CP_SINK_NAME = /^(exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)$/;
+  const aliases = new Set<string>();
+  const fromPromisify = (init: Node | undefined): boolean => {
+    if (!init || init.type !== "CallExpression") return false;
+    const name = memberName(init.callee) || (init.callee?.type === "Identifier" ? init.callee.name : "");
+    if (!/(^|\.)promisify$/.test(name)) return false;
+    const a = (init.arguments ?? [])[0];
+    const argName = a?.type === "Identifier" ? a.name : memberName(a);
+    return !!argName && CP_SINK_NAME.test(argName.replace(/^.*\./, ""));
+  };
+  for (const { ast } of parsed) {
+    walk.simple(ast as any, {
+      VariableDeclarator(n: any) {
+        if (n.id?.type === "Identifier" && fromPromisify(n.init)) aliases.add(n.id.name);
+        // `const { exec: runCmd, execSync: runCmdSync } = require("child_process")`
+        if (n.id?.type === "ObjectPattern" && n.init?.type === "CallExpression") {
+          const callName = n.init.callee?.name;
+          const mod = (n.init.arguments ?? [])[0];
+          if (callName === "require" && mod?.type === "Literal" && /^(node:)?child_process$/.test(String(mod.value))) {
+            for (const p of n.id.properties ?? []) {
+              const k = p.key?.name ?? p.key?.value;
+              const v = p.value;
+              if (typeof k === "string" && CP_SINK_NAME.test(k) && v?.type === "Identifier") aliases.add(v.name);
+            }
+          }
+        }
+      },
+      // `import { exec as runCmd } from "child_process"`
+      ImportDeclaration(n: any) {
+        const mod = n.source?.value;
+        if (!/^(node:)?child_process$/.test(String(mod))) return;
+        for (const s of n.specifiers ?? []) {
+          if (s.type !== "ImportSpecifier") continue;
+          const importedName = s.imported?.name;
+          const localName = s.local?.name;
+          if (CP_SINK_NAME.test(importedName) && localName && localName !== importedName) aliases.add(localName);
+        }
+      },
+    });
+  }
+  return aliases;
+}
+
 function buildIndex(parsed: Array<{ file: string; ast: Node }>): Map<string, IndexedFn[]> {
   const idx = new Map<string, IndexedFn[]>();
   const add = (key: string, fn: Node, file: string) => {
@@ -291,23 +431,53 @@ function buildIndex(parsed: Array<{ file: string; ast: Node }>): Map<string, Ind
     idx.set(key, list);
   };
   const isFn = (n: Node | undefined) => n && (n.type === "ArrowFunctionExpression" || n.type === "FunctionExpression");
+  // Object properties bound to a bare Identifier (`{ handler: getFigmaData }`) are indexed as
+  // aliases to resolve later — the referenced function might be defined later in the same file,
+  // so we resolve these in a second pass after all top-level fns are in the index.
+  const aliasBindings: Array<{ key: string; target: string; file: string }> = [];
+  const indexObjectExpr = (name: string, obj: any, file: string) => {
+    for (const p of obj.properties ?? []) {
+      const k = p.key?.name ?? p.key?.value;
+      if (typeof k !== "string") continue;
+      if (isFn(p.value)) add(`${name}.${k}`, p.value, file);
+      // `handler: funcName` — the tool-object pattern used by figma-mcp/Figma-Context-MCP,
+      // where the registration site passes `tool.handler` into `server.tool(..., tool.handler)`
+      // and the function body lives elsewhere. Without this the forward from the handler
+      // arrow dies at `getFigmaDataTool.handler(args, ...)` and the real sink is never reached.
+      else if (p.value?.type === "Identifier") aliasBindings.push({ key: `${name}.${k}`, target: p.value.name, file });
+    }
+  };
   for (const { file, ast } of parsed) {
     walk.simple(ast as any, {
       FunctionDeclaration(n: any) { if (n.id?.name) add(n.id.name, n, file); },
       VariableDeclarator(n: any) {
         if (n.id?.type !== "Identifier" || !n.init) return;
         if (isFn(n.init)) add(n.id.name, n.init, file);
-        else if (n.init.type === "ObjectExpression") {
-          for (const p of n.init.properties ?? []) {
-            const k = p.key?.name ?? p.key?.value;
-            if (typeof k === "string" && isFn(p.value)) add(`${n.id.name}.${k}`, p.value, file);
-          }
-        }
+        else if (n.init.type === "ObjectExpression") indexObjectExpr(n.id.name, n.init, file);
+      },
+      // Late binding: `let handle: Handle | null = null; handle = { all: (sql) => ... }`.
+      // MCPGoat's SQLi challenge shape — the ObjectExpression is attached to a pre-declared
+      // let via assignment, not at declaration. Without this the cross-closure `handle.all(sql)`
+      // call target can't be resolved.
+      AssignmentExpression(n: any) {
+        if (n.operator !== "=" || n.left?.type !== "Identifier") return;
+        if (isFn(n.right)) add(n.left.name, n.right, file);
+        else if (n.right?.type === "ObjectExpression") indexObjectExpr(n.left.name, n.right, file);
       },
       MethodDefinition(n: any) { // class methods: X.method via the enclosing class name is hard; index bare method name
         if (n.key?.name && isFn(n.value)) add(n.key.name, n.value, file);
       },
     });
+  }
+  // Second pass: resolve `handler: fnName` aliases against the now-complete function index.
+  for (const { key, target, file } of aliasBindings) {
+    const hit = idx.get(target);
+    // Only unambiguous resolutions get aliased — mirrors resolveCall's unique-only rule.
+    if (hit && hit.length === 1) {
+      const existing = idx.get(key) ?? [];
+      existing.push(hit[0]);
+      idx.set(key, existing);
+    }
   }
   return idx;
 }
@@ -339,7 +509,12 @@ const FS_OBJ = /(^|\.)(fs|fsp|fsPromises|promises)$/i;
 const FS_BARE = /^(readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|readdirSync|unlinkSync|rmSync|realpathSync|copyFileSync)$/;
 const NET_OBJ = /(^|\.)(axios|got|http|https|needle|superagent|undici|ky)$/i;
 const NET_METHOD = /^(get|post|put|patch|delete|request|fetch|head)$/;
-const SQL_METHOD = /^(query|execute|unsafe|raw)$/;
+// `prepare` is a sink too: better-sqlite3 / node:sqlite / sqlite3 all take the SQL as the only
+// prepare() argument, so a tainted template-built `db.prepare(\`SELECT … ${x}…\`)` is injectable
+// even before the downstream .all()/.get()/.run()/.each(). Adding it here catches the pattern
+// MCPGoat demonstrates (`handle = { all: (sql) => db.prepare(sql).all() }`) and the many node
+// sqlite handlers that call `prepare` directly with a built string.
+const SQL_METHOD = /^(query|execute|unsafe|raw|prepare)$/;
 const SQL_OBJ = /(^|\.)(db|database|conn|connection|pool|client|sequelize|knex|sql|prisma|pg|mysql|sqlite|cursor)$/i;
 
 // prototype pollution (CWE-1321): a RECURSIVE deep-merge / nested-set fed attacker data walks the input's
@@ -458,6 +633,7 @@ function urlPathOnlyNames(fn: Node, taint: Set<string>): Set<string> {
 
 interface Ctx {
   idx: Map<string, IndexedFn[]>;
+  cmdAlias: Set<string>; // local names bound to a child_process sink (promisify/aliased import)
   out: Finding[];
   label: string; // handler label for attribution
 }
@@ -465,21 +641,27 @@ interface Ctx {
 /** Analyze one function with a taint seed; emit sinks and recurse into forwarded functions.
  *  `seedPathOnly` names seed params whose taint is only a path suffix on a fixed host (forwarded from
  *  a caller that built the URL) — so a downstream `fetch(param)` is path manipulation, not host SSRF. */
-function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: number, visited: Set<Node>, via: string, seedPathOnly: string[] = []): void {
+function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: number, visited: Set<Node>, via: string, seedPathOnly: string[] = [], sqlSeed: string[] = []): void {
   if (!fn || visited.has(fn) || depth > MAX_DEPTH) return;
   visited.add(fn);
-  const taint = taintOf(fn, seed);
+  const { taint, cmdTaint } = taintOf(fn, seed);
   // SSRF-specific taint: drop names a COMPLETE private-net guard protects, re-add names only an
   // INCOMPLETE (bypassable) guard "cleared". Other sinks keep using `taint` (generic guard-clearing).
   const { safe: ssrfSafe, weak: ssrfWeak } = ssrfGuardSets(fn, seed, ctx.idx);
   const ssrfTaint = new Set<string>([...taint].filter((n) => !ssrfSafe.has(n)));
   for (const w of ssrfWeak) ssrfTaint.add(w);
   const sqlBuilt = strBuiltFromTaint(fn, taint);
+  // Cross-forward inheritance: caller passed a template/concat-built SQL expression into a param.
+  // That param's name is therefore "built from taint" in THIS function, so it fires a SQL sink
+  // `db.prepare(param)` or forwards into `handle.all(param)` (MCPGoat cross-closure case).
+  for (const s of sqlSeed) sqlBuilt.add(s);
   const protoGuarded = hasProtoGuard(fn, ctx.idx); // a __proto__/constructor key guard (here or in a resolved merge helper) suppresses merge sinks
   const pathOnly = new Set<string>(seedPathOnly);
   for (const n of urlPathOnlyNames(fn, taint)) pathOnly.add(n);
   const where = ctx.label + (via ? ` (via ${via})` : "");
   const tainted = (node: Node | undefined) => node && !isSanitized(node) && refsTaint(node, taint);
+  // Shell/code-exec sinks don't trust weak-shell-named bouncers (e.g. `isCommandAllowed`): use cmdTaint.
+  const cmdTainted = (node: Node | undefined) => node && !isSanitized(node) && refsTaint(node, cmdTaint);
   const ssrfTainted = (node: Node | undefined) => node && !isSanitized(node) && refsTaint(node, ssrfTaint);
   const refsSet = (node: Node | undefined, set: Set<string>) => {
     if (!node) return false;
@@ -497,6 +679,22 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
   };
   // a SQL arg is injectable if it's an inline template/concat of taint, or a var built that way
   const sqlInterp = (a: Node | undefined) => isConcatOrTemplate(a) || (a?.type === "Identifier" && sqlBuilt.has(a.name));
+  // Names bound in this function to `new RegExp(<dynamic>)` — regex objects whose pattern is built
+  // at runtime from concatenated strings. A `tainted.match(name)` into such a dynamic regex is a
+  // likely ReDoS vector when any string literal reachable through the regex construction carries a
+  // catastrophic-backtracking shape; the TypeScript SDK's UriTemplate.match (CVE-2026-0621 /
+  // GHSA-cqwc-fm46-7fff) is the canonical case — partToRegExp assembles `([^/]+(?:,[^/]+)*)` into
+  // the pattern that match() compiles and runs against the attacker's URI.
+  const dynamicRegexNames = new Set<string>();
+  walk.simple(fn as any, {
+    VariableDeclarator(d: any) {
+      if (d.id?.type !== "Identifier" || d.init?.type !== "NewExpression") return;
+      const name = d.init.callee?.name ?? memberName(d.init.callee) ?? "";
+      if (!/^(?:.*\.)?RegExp$/.test(name)) return;
+      const arg0 = d.init.arguments?.[0];
+      if (arg0 && arg0.type !== "Literal") dynamicRegexNames.add(d.id.name);
+    },
+  });
 
   const emit = (id: string, cwe: string, severity: Severity, title: string, detail: string, line?: number) =>
     ctx.out.push({ id, cwe, severity, title: `${title} in MCP ${where}`, detail, file, line, handler: where });
@@ -517,18 +715,30 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
       // option injects. This kills the sweep's dominant cmd-inj FP (execFile/spawn with a resolved
       // binary + user data in the args array). The `sh -c <tainted>` pattern is a deliberate,
       // FP-averse false-negative, exactly as in the Python engine.
-      const cpName = CP_BARE.test(bare) ? bare : ((CP_METHOD.test(prop) && CP_OBJ.test(obj)) ? prop : "");
+      const cpName = (CP_BARE.test(bare) || ctx.cmdAlias.has(bare)) ? bare : ((CP_METHOD.test(prop) && CP_OBJ.test(obj)) ? prop : "");
       if (cpName) {
+        // Shell mode counts only when `shell:` is a provably-truthy literal (true or a non-empty
+        // shell name like "sh"/"bash"). An IDENTIFIER (`shell: isWindows`), a conditional, or an
+        // ObjectExpression value is inconclusive — treating it as shell made every cross-platform
+        // launcher (`shell: isWindows` + argv array with user values) look like a shell string
+        // injection (betterdb-inc/monitor FP). Fall back to the argv-form rule: only taint in
+        // arg0 (the program) injects. The `sh -c <tainted>` pattern remains a deliberate FN here.
         const shellOpt = args.some((a) => a?.type === "ObjectExpression" &&
           (a.properties ?? []).some((p: Node) => (p.key?.name ?? p.key?.value) === "shell" &&
-            !(p.value?.type === "Literal" && p.value.value === false)));
-        const hit = shellOpt ? args.some((a) => tainted(a)) : tainted(args[0]);
+            p.value?.type === "Literal" &&
+            (p.value.value === true || (typeof p.value.value === "string" && p.value.value.length > 0))));
+        const hit = shellOpt ? args.some((a) => cmdTainted(a)) : cmdTainted(args[0]);
         if (hit)
           emit("cmd-injection", "CWE-78", "HIGH", "Tool input reaches a shell/command execution sink",
             `Attacker-influenced MCP input flows into \`${full || bare}(...)\`. A malicious tool call can inject OS commands. Use execFile with a fixed binary + array args, never a shell string.`, n.loc?.start.line);
       }
 
-      if ((bare === "eval" || bare === "Function" || /(^|\.)(runInNewContext|runInContext|compileFunction)$/.test(full)) && args.some((a) => tainted(a)))
+      // `eval` / `Function` are bare globals; vm's `runInContext` / `runInNewContext` / `compileFunction`
+      // are commonly used BOTH as `vm.runInContext(code, ctx)` (dotted) and as a bare call of a named
+      // import (`import { runInContext } from "node:vm"; runInContext(code, ctx)` — CVE-2026-5059 /
+      // aws-mcp). Match both shapes.
+      const VM_SINK = /^(runInNewContext|runInContext|compileFunction)$/;
+      if ((bare === "eval" || bare === "Function" || VM_SINK.test(bare) || /(^|\.)(runInNewContext|runInContext|compileFunction)$/.test(full)) && args.some((a) => cmdTainted(a)))
         emit("code-exec", "CWE-94", "HIGH", "Tool input reaches a code-execution sink",
           `Attacker-influenced MCP input flows into \`${full || bare}(...)\` — arbitrary code execution in the server process.`, n.loc?.start.line);
 
@@ -537,7 +747,10 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
         emit("path-traversal", "CWE-22", "HIGH", "Tool input reaches a filesystem path sink",
           `Attacker-influenced MCP input is used as the path in \`${full}(...)\` with no traversal guard — a crafted \`../\` reads/writes arbitrary files. Resolve against a fixed root and reject paths that escape it.`, n.loc?.start.line);
 
-      const isNet = bare === "fetch" || bare === "axios" || (NET_METHOD.test(prop) && NET_OBJ.test(obj)) || /(^|\.)fetch$/.test(full);
+      // `.fetch(remote, branch)` on a git-service receiver is simple-git's `git fetch`, not a
+      // network fetch — don't flag SSRF. Mirrors the git-merge filter above.
+      const gitFetchReceiver = prop === "fetch" && /(^|\.)(gitService|simpleGit|git|repo|repository|scm|nodegit|isomorphicGit)$/i.test(obj);
+      const isNet = (bare === "fetch" || bare === "axios" || (NET_METHOD.test(prop) && NET_OBJ.test(obj)) || /(^|\.)fetch$/.test(full)) && !gitFetchReceiver;
       if (isNet && args[0]) {
         const cls = urlClass(args[0]);
         // a URL reachable only because an INCOMPLETE private-network guard "cleared" it = live bypass
@@ -547,7 +760,13 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
           `Attacker-influenced MCP input is the URL of \`${full || bare}(...)\` — SSRF: the attacker picks the destination (internal metadata endpoints, localhost services). Allowlist hosts.`, n.loc?.start.line);
         else if (cls === "path") emit("ssrf", "CWE-918", "MEDIUM", "Tool input is a path/query on a fixed-host URL",
           `Attacker-influenced MCP input is interpolated into the PATH/query of \`${full || bare}(...)\`, but the host is fixed (a literal or base-URL prefix precedes it) — not host-controlled SSRF. Still worth a path-traversal/parameter-tampering check; confirm the base host and that \`../\` can't redirect it.`, n.loc?.start.line);
-        else if (args.slice(1).some((a) => tainted(a))) emit("ssrf", "CWE-918", "MEDIUM", "Tool input is sent in an outbound request body",
+        // Body-tainted SSRF fires only when the URL itself carries tool taint. A fully untainted
+        // destination (literal, or an env/base-URL prefix the attacker can't influence) sends
+        // attacker-provided data to a fixed endpoint — a trust-model concern, not a scanner-level
+        // SSRF vector. Suppresses the cloudflare-blog `cloudflareFetch(\`${searchBase}/search\`,
+        // { body: JSON.stringify({ query }) })` FP without dropping real body-egress on tainted
+        // or path-tainted URLs.
+        else if (args.slice(1).some((a) => tainted(a)) && tainted(args[0])) emit("ssrf", "CWE-918", "MEDIUM", "Tool input is sent in an outbound request body",
           `Attacker-influenced MCP input is in the body/options of \`${full || bare}(...)\` (data egress, not URL control). Confirm the destination is trusted.`, n.loc?.start.line);
       }
 
@@ -556,22 +775,43 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
           `Attacker-influenced MCP input is concatenated/templated into \`${full}(...)\` instead of a parameterized query — SQL injection. Use bound parameters.`, n.loc?.start.line);
 
       // prototype pollution (CWE-1321): attacker data into a recursive deep-merge / nested-set.
+      // `.merge(...)` on a VCS-service-shaped receiver (simple-git / nodegit / isomorphic-git /
+      // GitService) is the git library's merge, NOT a recursive object merge — skip prototype
+      // pollution. Same shape: a bare `merge`-named method called on an object whose dotted path
+      // names a git/scm service. This filter lets git-mcp-server style code through cleanly.
+      const gitServiceReceiver = /(^|\.)(gitService|simpleGit|git|repo|repository|scm|nodegit|isomorphicGit)$/i.test(obj);
       if ((MERGE_SINK.test(prop) || MERGE_SINK.test(bare) || (/^set$/.test(prop) && /(^|\.)(_|lodash)$/.test(obj)))
-          && !protoGuarded && args.some((a) => tainted(a)))
+          && !gitServiceReceiver && !protoGuarded && args.some((a) => tainted(a)))
         emit("prototype-pollution", "CWE-1321", "HIGH", "Tool input flows into a recursive merge/set",
           `Attacker-influenced MCP input is a source/path for \`${full || bare}(...)\` (recursive deep-merge / nested set). A payload with a \`__proto__\`/\`constructor\` key pollutes Object.prototype. Reject those keys, or use a null-prototype object / Map.`, n.loc?.start.line);
 
       // ReDoS (CWE-1333): attacker controls the regex PATTERN (arg0 of a pattern method / RegExp()).
+      // An ObjectExpression / ArrayExpression arg means it's an API call like
+      // `env.AI_SEARCH.search({query})` or `grid.match([x,y])` — not a regex pattern, so skip.
+      const redosArg0Shape = args[0]?.type;
+      const notRegexShape = redosArg0Shape === "ObjectExpression" || redosArg0Shape === "ArrayExpression";
+      // A `.match`/`.search`/… that resolves to a user-defined function in THIS project is a
+      // custom method that happens to share the name (e.g. UriTemplate.match(uri)) — it's not
+      // String.prototype.match, so its first arg isn't a regex pattern. Skip the HIGH emit and
+      // let the cross-forward take over; the real ReDoS, if any, is inside that method's body.
+      const propResolvesInProject = REDOS_PAT_METHOD.test(prop) && !!resolveCall(callee, ctx.idx);
       if ((bare === "RegExp" || /(^|\.)RegExp$/.test(full)) && tainted(args[0]))
         emit("redos", "CWE-1333", "HIGH", "Tool input is compiled into a regular expression",
           `Attacker-influenced MCP input is the pattern of \`${full || bare}(...)\` — a crafted pattern (catastrophic backtracking or a huge pattern) hangs the event loop (ReDoS). Validate/bound the pattern, or don't build regexes from tool input.`, n.loc?.start.line);
-      else if (REDOS_PAT_METHOD.test(prop) && tainted(args[0]))
+      else if (REDOS_PAT_METHOD.test(prop) && !notRegexShape && !propResolvesInProject && tainted(args[0]))
         emit("redos", "CWE-1333", "HIGH", "Tool input is used as a regular-expression pattern",
           `Attacker-influenced MCP input is the pattern passed to \`${full}(...)\` — a crafted regex causes catastrophic backtracking (ReDoS). Treat tool input as a literal (escape it) rather than a pattern.`, n.loc?.start.line);
       // ReDoS (MEDIUM): tainted INPUT tested against a statically catastrophic regex literal.
       else if (REDOS_PAT_METHOD.test(prop) && refsTaint(callee?.object, taint) && isEvilRegexLiteral(args[0]))
         emit("redos", "CWE-1333", "MEDIUM", "Tool input is matched against a catastrophic regex",
           `Attacker-influenced MCP input is matched by \`${full}(...)\` against a regex with nested quantifiers (catastrophic backtracking) — a crafted input hangs the event loop (ReDoS). Rewrite the regex to avoid nested quantifiers, or cap input length.`, n.loc?.start.line);
+      // ReDoS (MEDIUM): tainted INPUT matched against a RUNTIME-ASSEMBLED regex (`new RegExp(x)`
+      // where x is not a plain literal). The compiled pattern's shape isn't visible here, but a
+      // dynamically-assembled regex that ingests attacker data is the exact UriTemplate shape of
+      // CVE-2026-0621 / GHSA-cqwc-fm46-7fff — safe to flag MEDIUM even without proving the shape.
+      else if (REDOS_PAT_METHOD.test(prop) && refsTaint(callee?.object, taint) && args[0]?.type === "Identifier" && dynamicRegexNames.has(args[0].name))
+        emit("redos", "CWE-1333", "MEDIUM", "Tool input is matched against a runtime-assembled regex",
+          `Attacker-influenced MCP input is matched by \`${full}(...)\` against a regex compiled at runtime from assembled strings — if any assembled fragment has nested quantifiers (e.g. \`([^/]+(?:,[^/]+)*)\`), a crafted input hangs the event loop (ReDoS; UriTemplate CVE-2026-0621 pattern). Cap input length, or move the match to a linear-time matcher.`, n.loc?.start.line);
 
       // cross-function forward: a tainted arg handed to a resolvable function -> follow it.
       // but NOT into a guard/validator (validatePath/sanitize/…): its internals legitimately
@@ -581,18 +821,27 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
         const params: Node[] = resolved.fn.params ?? [];
         const nextSeed = new Set<string>();
         const nextPathOnly = new Set<string>();
+        const nextSqlSeed = new Set<string>();
         args.forEach((a, i) => {
-          if (!tainted(a)) return;
+          // A SQL-built arg forwards even if its own Identifier isn't in the taint set — mirror
+          // Python's sql_seed propagation so `handle.all(sql)` with sql = `SELECT ... ${term}` is
+          // followed into the arrow function where `db.prepare(sql).all()` is the real sink.
+          const isSqlBuilt = isConcatOrTemplate(a) ? refsTaint(a, taint) : (a?.type === "Identifier" && sqlBuilt.has(a.name));
+          if (!tainted(a) && !isSqlBuilt) return;
           const p = params[i] ?? params.find((pp) => pp?.type === "RestElement");
           const isPath = (a?.type === "Identifier" && pathOnly.has(a.name)) || classifyUrlTaint(a, taint) === "path";
-          for (const nm of paramNames(p)) { nextSeed.add(nm); if (isPath) nextPathOnly.add(nm); }
+          for (const nm of paramNames(p)) {
+            nextSeed.add(nm);
+            if (isPath) nextPathOnly.add(nm);
+            if (isSqlBuilt) nextSqlSeed.add(nm);
+          }
         });
-        if (nextSeed.size) analyzeFn(resolved.fn, [...nextSeed], resolved.file, ctx, depth + 1, visited, via ? `${via} -> ${full || bare}` : (full || bare), [...nextPathOnly]);
+        if (nextSeed.size) analyzeFn(resolved.fn, [...nextSeed], resolved.file, ctx, depth + 1, visited, via ? `${via} -> ${full || bare}` : (full || bare), [...nextPathOnly], [...nextSqlSeed]);
       }
     },
     TaggedTemplateExpression(n: any) {
       const tag = n.tag?.type === "Identifier" ? n.tag.name : memberName(n.tag);
-      if ((/^\$$/.test(tag) || /(^|\.)(execa|zx|sh|\$)$/.test(tag)) && (n.quasi?.expressions ?? []).some((e: Node) => refsTaint(e, taint)))
+      if ((/^\$$/.test(tag) || /(^|\.)(execa|zx|sh|\$)$/.test(tag)) && (n.quasi?.expressions ?? []).some((e: Node) => refsTaint(e, cmdTaint)))
         emit("cmd-injection", "CWE-78", "HIGH", "Tool input reaches a shell/command execution sink",
           `Attacker-influenced MCP input is interpolated into a shell template \`${tag}\`...\`\` — a malicious tool call can inject OS commands.`, n.loc?.start.line);
     },
@@ -600,7 +849,7 @@ function analyzeFn(fn: Node, seed: string[], file: string, ctx: Ctx, depth: numb
       // `new vm.Script(code)` and `new Function(body)` (+ Generator/AsyncFunction) build executable
       // code from a string — a code-exec sink like eval().
       const newName = n.callee?.name ?? memberName(n.callee);
-      if (/(^|\.)(Script|Function|GeneratorFunction|AsyncFunction)$/.test(newName) && (n.arguments ?? []).some((a: Node) => a && refsTaint(a, taint)))
+      if (/(^|\.)(Script|Function|GeneratorFunction|AsyncFunction)$/.test(newName) && (n.arguments ?? []).some((a: Node) => a && refsTaint(a, cmdTaint)))
         emit("code-exec", "CWE-94", "HIGH", "Tool input reaches a code-execution sink",
           `Attacker-influenced MCP input flows into \`new ${newName}(...)\` — arbitrary code execution.`, n.loc?.start.line);
       // ReDoS: new RegExp(taintedPattern) — attacker controls the compiled regex.
@@ -632,13 +881,14 @@ export function scanProject(files: Array<{ file: string; source: string }>): Fin
     if (ast) parsed.push({ file: f.file, source: f.source, ast });
   }
   const idx = buildIndex(parsed);
+  const cmdAlias = buildCmdAliasIndex(parsed);
   const out: Finding[] = [];
   const mcpParsed = parsed.filter((p) => isMcpFile(p.source));
   out.push(...scanUnbounded(mcpParsed)); // transport-level unbounded body / JSON-RPC batch (CWE-770)
   for (const { file, source, ast } of parsed) {
     if (!isMcpFile(source)) continue;
     for (const h of findHandlers(ast)) {
-      const ctx: Ctx = { idx, out, label: `${h.kind} "${h.label}"` };
+      const ctx: Ctx = { idx, cmdAlias, out, label: `${h.kind} "${h.label}"` };
       // tool-poisoning: injection text / invisible unicode in the registration metadata
       for (const s of h.metaStrings) {
         if (INVISIBLE.test(s)) { out.push(poison(file, h, `contains zero-width / bidi / unicode-tag characters — a channel for instructions the human reviewer can't see but the model reads (tool poisoning / rug-pull).`)); break; }

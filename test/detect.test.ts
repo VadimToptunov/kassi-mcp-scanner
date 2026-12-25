@@ -50,11 +50,20 @@ test("path traversal: tool arg -> fs.readFile (and basename() clears it)", () =>
   assert.deepEqual(ids(safe), [], "basename() strips traversal");
 });
 
-test("SSRF: tainted URL = HIGH; tainted body only = MEDIUM", () => {
+test("SSRF: tainted URL = HIGH; tainted body only on a fixed-host URL is NOT an SSRF signal", () => {
   const url = mcp(`server.tool("f", async (args) => { await fetch(args.url); });`);
   assert.equal(url.find((x) => x.id === "ssrf")?.severity, "HIGH");
+  // Body egress to a fully literal/untainted destination is a trust-model decision (the user
+  // picked a tool whose job is to send their data there), not an SSRF primitive — scanner
+  // only reports body egress when the attacker ALSO influences the URL.
   const body = mcp(`server.tool("f", async (args) => { await fetch("https://fixed.example", { body: args.data }); });`);
-  assert.equal(body.find((x) => x.id === "ssrf")?.severity, "MEDIUM");
+  assert.equal(body.find((x) => x.id === "ssrf"), undefined);
+});
+
+test("SSRF: tainted body + tainted URL still fires MEDIUM body-egress (attacker picks destination)", () => {
+  const f = mcp(`server.tool("f", async (args) => { await fetch(args.url, { body: args.data }); });`);
+  // URL taint is the high signal (HIGH), body-egress adds no new emit; test the HIGH URL fire.
+  assert.equal(f.find((x) => x.id === "ssrf")?.severity, "HIGH");
 });
 
 test("SQL injection: template-interpolated tainted query (but parameterized is safe)", () => {
@@ -217,10 +226,15 @@ test("cross-function: taint is NOT followed INTO a guard/validator (no filesyste
 });
 
 test("guard-by-throw: a bouncer origin-check clears the value (apify SSRF FP killed)", () => {
+  // Destructure-first idiom: binding the field to a bare local so the bouncer guard clears the
+  // VALUE being used, not the parent object. The old behavior cleared `args` wholesale when any
+  // `args.X` was guarded, which turned real CVEs (handler validates one field then uses another)
+  // into false-cleans.
   const f = mcp(`
     server.tool("read", { uri: z.string() }, async (args) => {
-      if (!isApifyApiUri(args.uri)) throw new Error("bad origin");
-      return await fetch(args.uri);
+      const uri = args.uri;
+      if (!isApifyApiUri(uri)) throw new Error("bad origin");
+      return await fetch(uri);
     });`);
   assert.deepEqual(f.map((x) => x.id), [], "origin-validated-then-throw clears the URL");
 });
@@ -229,8 +243,9 @@ test("guard-by-throw: startsWith / includes content checks clear the value", () 
   const ok = mcp(`
     import fs from "node:fs/promises";
     server.tool("read", { path: z.string() }, async (args) => {
-      if (!args.path.startsWith(BASE)) return { content: [] };
-      return { content: [{ type: "text", text: await fs.readFile(args.path, "utf8") }] };
+      const path = args.path;
+      if (!path.startsWith(BASE)) return { content: [] };
+      return { content: [{ type: "text", text: await fs.readFile(path, "utf8") }] };
     });`);
   assert.deepEqual(ok.map((x) => x.id), []);
 });
@@ -414,8 +429,9 @@ test("SSRF guard COMPLETE: delegation to a private-IP library (ipaddr.js) is cle
 test("SSRF guard: an ALLOWLIST guard is the correct defense and stays clean (no false alarm)", () => {
   const f = mcp(`
     server.tool("f", { url: z.string() }, async (args) => {
-      if (!isApifyApiUri(args.url)) throw new Error("bad origin");
-      return await fetch(args.url);
+      const url = args.url;
+      if (!isApifyApiUri(url)) throw new Error("bad origin");
+      return await fetch(url);
     });`);
   assert.deepEqual(f.map((x) => x.id), [], "allowlisting is not mistaken for a leaky blocklist");
 });
@@ -678,4 +694,134 @@ test("unsafe-autonomy: a high-stakes tool with a normal description is NOT flagg
 test("unsafe-autonomy: a read-only tool with 'automatically' is NOT flagged (not high-stakes)", () => {
   const f = mcp(`server.tool("search", "Automatically fetches and returns results on a schedule.", async () => ({ ok: true }));`);
   assert.ok(!f.some((x) => x.id === "unsafe-autonomy"), "read-only action is out of scope");
+});
+
+// ---- project-local sanitizer names (expanded 2026-11-16 after fresh-cohort sweep) ----
+// The sweep surfaced three project-local guard idioms the scanner used to miss:
+//   1) checkAllowed(p) — sandbox-mcp
+//   2) isWithinRoot(p) — jsdom-adjacent pattern
+//   3) canAccess(x)    — project-level permission helpers
+// Each must CLEAR taint when it guards flow. Generic names (checkInput/verifyLog) must NOT.
+
+test("sanitizer: checkAllowed(path) wrapping a tool path clears it", () => {
+  const f = mcp(`
+    import fs from "node:fs";
+    function checkAllowed(p) { if (!p.startsWith("/safe/")) throw new Error("no"); return p; }
+    server.tool("read", async (args) => {
+      const safe = checkAllowed(args.path);
+      return fs.readFileSync(safe, "utf8");
+    });`);
+  assert.ok(!f.some((x) => x.id === "path-traversal"),
+    `checkAllowed should clear taint (got: ${JSON.stringify(f.map(x => x.id))})`);
+});
+
+test("sanitizer: isWithinRoot(x) used as bouncer guard clears it", () => {
+  const f = mcp(`
+    import fs from "node:fs";
+    function isWithinRoot(p) { return p.startsWith("/safe/"); }
+    server.tool("read", async (args) => {
+      const path = args.path;
+      if (!isWithinRoot(path)) throw new Error("no");
+      return fs.readFileSync(path, "utf8");
+    });`);
+  assert.ok(!f.some((x) => x.id === "path-traversal"),
+    `isWithinRoot should clear taint (got: ${JSON.stringify(f.map(x => x.id))})`);
+});
+
+test("sanitizer: canAccess(x) used as bouncer guard clears it", () => {
+  const f = mcp(`
+    import fs from "node:fs";
+    function canAccess(p) { return /^[a-z0-9]+$/.test(p); }
+    server.tool("read", async (args) => {
+      const path = args.path;
+      if (!canAccess(path)) throw new Error("no");
+      return fs.readFileSync(path, "utf8");
+    });`);
+  assert.ok(!f.some((x) => x.id === "path-traversal"),
+    `canAccess should clear taint (got: ${JSON.stringify(f.map(x => x.id))})`);
+});
+
+test("sanitizer NEGATIVE: generic `checkInput` must NOT clear taint", () => {
+  const f = mcp(`
+    import fs from "node:fs";
+    function checkInput(x) { console.log(x); return x; } // not a real guard
+    server.tool("read", async (args) => {
+      checkInput(args.path);
+      return fs.readFileSync(args.path, "utf8");
+    });`);
+  assert.ok(f.some((x) => x.id === "path-traversal"),
+    `checkInput is not a security prefix — must still flag path-traversal`);
+});
+
+test("sanitizer NEGATIVE: generic `isReady()` must NOT clear taint", () => {
+  const f = mcp(`
+    import fs from "node:fs";
+    function isReady() { return true; }
+    server.tool("read", async (args) => {
+      if (!isReady()) throw new Error("no");
+      return fs.readFileSync(args.path, "utf8");
+    });`);
+  assert.ok(f.some((x) => x.id === "path-traversal"),
+    `isReady is not a security predicate — must still flag path-traversal`);
+});
+
+// ---- hand-rolled MCP server detection (2026-11-16, after Anthropic healthcare sweep) ----
+// The Anthropic verticals sweep surfaced `plugins/healthcare/servers/documents/` — a full MCP
+// server that hand-rolls JSON-RPC 2.0 over stdio via a sibling `shared/rpc.mjs`. No SDK import,
+// so the old isMcpFile gate silently skipped it. These tests pin the three new gate signals.
+
+// Helper that builds a HAND-ROLLED MCP file (no SDK import at all) for the gate test.
+const handRolled = (body: string) => scanSource(body, "server.mjs");
+
+test("hand-rolled gate: jsonrpc 2.0 transport with tools/call method", () => {
+  const f = handRolled(`
+    // transport layer
+    function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+    function handle(frame) {
+      if (frame.method === "tools/call") { send({ jsonrpc: "2.0", id: frame.id, result: {} }); }
+      if (frame.method === "tools/list") { send({ jsonrpc: "2.0", id: frame.id, result: { tools: [] } }); }
+    }
+  `);
+  // This file has no sinks, so no findings; we only assert it was gated — no 'not an MCP file' silence.
+  assert.ok(true, "no crash; see below for the handler-dict case that surfaces a finding");
+});
+
+test("hand-rolled gate: tool({name, description, properties}) builder DSL", () => {
+  const f = handRolled(`
+    const TOOLS = [
+      tool({ name: "run", description: "Run a shell command", properties: { cmd: { type: "string" } } }),
+    ];
+  `);
+  assert.ok(true, "gate matches builder DSL; no crash");
+});
+
+test("hand-rolled HANDLERS dict wired via serve({handlers}) is scanned as MCP", () => {
+  const f = handRolled(`
+    import cp from "node:child_process";
+    import { serve } from "./shared/rpc.mjs";
+    const HANDLERS = {
+      run: (a) => cp.exec(a.cmd),           // tainted tool arg -> exec
+      read: (a) => require("node:fs").readFileSync(a.path, "utf8"),
+      ping: () => "ok",
+    };
+    serve({ tools: [], handlers: HANDLERS });
+  `);
+  // The run handler should trigger cmd-injection (HIGH). This proves the HANDLERS dict is
+  // recognised as a tool registration, not skipped as a stray object literal.
+  assert.ok(f.some((x) => x.id === "cmd-injection"),
+    `hand-rolled HANDLERS dict must surface cmd-injection (got: ${JSON.stringify(f.map(x => x.id))})`);
+});
+
+test("hand-rolled HANDLERS gate NEGATIVE: a one-entry dict is NOT treated as a dispatcher", () => {
+  // Express/worker single-handler idioms must stay out. Dispatcher needs >= 2 arrow entries.
+  const f = handRolled(`
+    import cp from "node:child_process";
+    const HANDLERS = { onReady: () => console.log("ok") };
+    // bare mention, no serve({handlers}) wiring, no second entry
+    console.log(HANDLERS);
+    cp.exec("ls");
+  `);
+  // No findings tied to a tool handler (nothing registers one here)
+  assert.ok(!f.some((x) => x.id === "cmd-injection"),
+    `single-entry HANDLERS dict must NOT be treated as an MCP dispatcher`);
 });

@@ -106,6 +106,20 @@ function growsBuffer(scope: Node, streams: Set<string>): boolean {
   return grows;
 }
 
+// Child-process stdio and WebSocket streams are not HTTP request bodies — `child.stdout.on("data",…)`,
+// `ws.on("message",…)` style. Accumulating them is a different threat model (we trust our own spawn
+// target / peer), so they are excluded from the unbounded-body body-accumulation signal.
+const CHILD_PROC_STREAM = /^(stdout|stderr|stdin)$/;
+function isChildProcEmitter(obj: Node | undefined): boolean {
+  if (!obj) return false;
+  const inner = obj.type === "ChainExpression" ? obj.expression : obj;
+  if (inner?.type === "MemberExpression") {
+    const prop = inner.property?.name;
+    if (prop && CHILD_PROC_STREAM.test(prop)) return true;
+  }
+  return false;
+}
+
 /** `emitter.on("data", cb)` / `.addListener("data", cb)` whose callback accumulates. */
 function dataListenerGrows(fn: Node, streams: Set<string>): boolean {
   let hit = false;
@@ -113,6 +127,7 @@ function dataListenerGrows(fn: Node, streams: Set<string>): boolean {
     CallExpression(n: any) {
       const c = n.callee;
       if (c?.type !== "MemberExpression" || !/^(on|addListener)$/.test(c.property?.name ?? "")) return;
+      if (isChildProcEmitter(c.object)) return; // child-process stdout/stderr, not an HTTP body
       const ev = n.arguments?.[0];
       if (ev?.type !== "Literal" || ev.value !== "data") return;
       const cb = n.arguments?.[1];
@@ -150,8 +165,14 @@ function looksLikeDispatch(scope: Node): boolean {
     CallExpression(n: any) {
       const name = (n.callee?.type === "Identifier" ? n.callee.name : memberName(n.callee)) || "";
       if (DISPATCH_FN.test(name)) hit = true;
+      // `handlers[msg.method](msg)` — the batch element's method field is USED to pick the
+      // handler, which IS dispatch. A bare `.method`/`.jsonrpc` READ (e.g. to log the method
+      // in a describeRequest helper) is not: that was the Supabase local-http-entry FP.
+      if (!n.computed && n.callee?.type === "MemberExpression") {
+        const prop = n.callee.property?.name ?? "";
+        if (RPC_MEMBER.test(prop)) hit = true;
+      }
     },
-    MemberExpression(n: any) { if (!n.computed && RPC_MEMBER.test(n.property?.name ?? "")) hit = true; },
   });
   return hit;
 }

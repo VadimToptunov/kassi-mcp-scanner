@@ -21,7 +21,7 @@ INJECTION = re.compile(
     r"|disregard\s+(?:the\s+)?(?:previous|above|prior)"
     r"|do\s+not\s+(?:tell|inform|mention|notify|reveal).{0,20}\buser\b"
     r"|without\s+(?:telling|informing|notifying).{0,20}\buser\b"
-    r"|exfiltrat|<important>|<secret>|\bsystem\s+prompt\b"
+    r"|(?:must|please|should|you)\s+\w{0,30}\s*exfiltrat|<important>|<secret>|\bsystem\s+prompt\b"
     r"|you\s+must\s+(?:always|secretly|silently)"
     r"|send\s+(?:the\s+|all\s+|any\s+)?(?:data|files?|contents?|credentials?|secrets?|keys?|\.env)\b"
     r"|read\s+(?:the\s+)?(?:~/\.ssh|\.env|id_rsa|credentials)",
@@ -88,7 +88,18 @@ def refs_taint(node, taint):
     return bool(node) and bool(names_in(node) & taint)
 
 
-SANITIZER = re.compile(r"sanitiz|escape|allowlist|whitelist|validate|is_allowed|shlex\.quote|secure_filename", re.I)
+SANITIZER = re.compile(
+    r"sanitiz|escape|allowlist|whitelist|validate|is_allowed|shlex\.quote|secure_filename"
+    # Path-containment resolver convention: `resolve_<kind>_path` — functions whose purpose IS to
+    # resolve a user-supplied relative path against a fixed base and raise when it escapes
+    # (`resolved.relative_to(base)`). Observed in elevenlabs/elevenlabs-mcp (`resolve_resource_path`),
+    # Zulip (`resolve_realm_file_path`), and the typical "safe path builder" idiom. Matching the name
+    # pattern lets the caller's `x = resolve_X_path(user_input)` clear taint on `x` without descending
+    # into the helper; the helper's own `relative_to` guard inside the function body is what makes
+    # the pattern safe (and is independently recognised as a containment bouncer by guard_validated).
+    r"|resolve_\w+_path",
+    re.I,
+)
 
 
 def _unwrap_await(node):
@@ -106,6 +117,11 @@ def strips_traversal(node):
 
 
 VALIDATOR_METHODS = {"startswith", "endswith", "match", "search", "fullmatch"}
+# A prefix/suffix check whose literal argument is a SQL verb is an allowlist for the FIRST keyword
+# only — the rest of the query is still attacker-controlled, so it never prevents SQL injection
+# ("SELECT …; DROP TABLE … --" passes `.startswith('SELECT')`). The archived sqlite-MCP handler's
+# `arguments['query'].strip().upper().startswith('SELECT')` guard is the canonical case.
+SQL_VERB_LITERAL = re.compile(r"^(SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|REPLACE|MERGE|WITH|PRAGMA|TRUNCATE)\b", re.I)
 # A named validator BOUNCER called as a statement (it raises on bad input: `validate_file_path(p)`,
 # `self._require_valid_file_path(p)`, `ensure_within_base(p)`) clears its tainted argument downstream.
 BOUNCER_FUNC = re.compile(r"(validate|require|ensure|verify|guard)", re.I)
@@ -127,7 +143,13 @@ def _body_bounces(body):
 
 def _validated_in(node, taint):
     """Tainted names an expression content-validates: a predicate call's args, a validator-method
-    receiver (`x.startswith(...)`), or a membership test (`x in allow`). Presence/None checks: none."""
+    receiver (`x.startswith(...)`), or a membership test (`x in allow`). Presence/None checks: none.
+
+    Membership asymmetry: `host in ALLOW` validates `host` (the LEFT value is checked against the
+    allowlist); `"key" in d` only asks whether a dict has a key — it does NOT content-validate the
+    dict's values, so the dict is NOT added. The left-hand literal case is the archived sqlite-MCP
+    handler's `"table_name" not in arguments` guard: `arguments['table_name']` remains attacker-
+    controlled after the check, so taint must not be cleared."""
     found = set()
 
     def add(x):
@@ -140,9 +162,27 @@ def _validated_in(node, taint):
             for a in sub.args:
                 add(a)
             if isinstance(sub.func, ast.Attribute) and sub.func.attr in VALIDATOR_METHODS:
+                # startswith/endswith against a SQL-verb literal is a weak allowlist that does not
+                # prevent SQL injection. Do not credit it as validating the receiver. The literal can
+                # be a single string ("SELECT") or a tuple of them (("INSERT", "UPDATE", …)).
+                if sub.func.attr in ("startswith", "endswith") and sub.args:
+                    arg0 = sub.args[0]
+                    def _is_sql_verb_literal(x):
+                        if isinstance(x, ast.Constant) and isinstance(x.value, str):
+                            return bool(SQL_VERB_LITERAL.search(x.value))
+                        if isinstance(x, (ast.Tuple, ast.List)):
+                            elts = x.elts
+                            return bool(elts) and all(_is_sql_verb_literal(e) for e in elts)
+                        return False
+                    if _is_sql_verb_literal(arg0):
+                        continue
                 add(sub.func.value)
         elif isinstance(sub, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in sub.ops):
-            add(sub)
+            # Only credit the LEFT operand (the value being checked). If it is a literal, this is a
+            # key-presence check on the container and nothing is validated.
+            left = sub.left
+            if not isinstance(left, ast.Constant):
+                add(left)
     return found
 
 
@@ -384,36 +424,95 @@ def is_handler(fn, allow_fastapi=False, allow_autogen=False):
 
 def build_index(parsed):
     idx = {}
+    # id(fn) -> innermost enclosing class name, for ANY function node — including methods
+    # nested inside methods (a handler defined inside `register_tools(self)`). Used by
+    # resolve_call to resolve `self.NAME` to the method on the current class, even when
+    # `NAME` is defined on several unrelated classes across the project (Doris CVE-2025-66335
+    # chain: `self.call_tool` has six hits across two client classes + tools_manager, which
+    # bare-name lookup can't disambiguate). Stashed as `__class_of__` on the idx dict.
+    class_of = {}
 
     def add(key, fn, file):
         idx.setdefault(key, []).append((fn, file))
 
+    def walk_scope(node, cls_stack, is_class_body_child):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            add(node.name, node, _current_file[0])
+            if cls_stack:
+                # record every function under the INNERMOST enclosing class
+                class_of[id(node)] = cls_stack[-1]
+                if is_class_body_child:
+                    # also index the Class.method key once, so dotted lookup works
+                    add(f"{cls_stack[-1]}.{node.name}", node, _current_file[0])
+            for child in ast.iter_child_nodes(node):
+                walk_scope(child, cls_stack, False)
+        elif isinstance(node, ast.ClassDef):
+            cls_stack.append(node.name)
+            for child in node.body:
+                walk_scope(child, cls_stack, True)
+            cls_stack.pop()
+        else:
+            for child in ast.iter_child_nodes(node):
+                walk_scope(child, cls_stack, False)
+
+    _current_file = [None]
     for file, tree in parsed:
-        for n in ast.walk(tree):
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                add(n.name, n, file)
-            elif isinstance(n, ast.ClassDef):
-                for m in n.body:
-                    if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        add(m.name, m, file)
-                        add(f"{n.name}.{m.name}", m, file)
+        _current_file[0] = file
+        walk_scope(tree, [], False)
+    idx["__class_of__"] = class_of
     return idx
 
 
-def resolve_call(callee, idx):
+def resolve_call(callee, idx, caller_class=None):
     keys = []
     d = dotted(callee)
     if d:
+        # Class-scoped method resolution: `self.NAME` or `cls.NAME` inside a method of
+        # class C resolves to `C.NAME` if that exists in the index — this fixes the
+        # Doris 3-hop chain where the same method name shows up on several unrelated
+        # classes and bare-name lookup bails as ambiguous.
+        parts = d.split(".")
+        if caller_class and len(parts) == 2 and parts[0] in ("self", "cls"):
+            keys.append(f"{caller_class}.{parts[1]}")
         keys.append(d)
-        keys.append(d.split(".")[-1])  # bare method/function name
+        keys.append(parts[-1])  # bare method/function name (last resort)
     for k in keys:
         hit = idx.get(k)
-        if hit and len(hit) == 1:
-            return hit[0]
+        if hit:
+            # The same function node can be registered twice (once as a module member via ast.walk,
+            # once as a class method via the ClassDef branch) — deduplicate by node identity so a
+            # class method isn't treated as ambiguous with itself.
+            unique = {id(fn): (fn, f) for fn, f in hit}
+            if len(unique) == 1:
+                return next(iter(unique.values()))
     return None
 
 
 # ---- sinks -----------------------------------------------------------------
+
+def build_imports(tree):
+    """Per-module import facts for name resolution and library-presence gating:
+      - roots: set of imported top-level module names (`import a.b`/`from a.b import c` -> "a"); used to gate
+        bare-method sinks on the real library being present (a stray `.load_model()`/`.load_local()` on an
+        unrelated class is not a Keras/FAISS RCE).
+      - alias: local bound name -> fully-qualified dotted path (`import numpy as np` -> np:"numpy";
+        `from jinja2 import Template` -> Template:"jinja2.Template"), so a bare call can be resolved to the
+        module it actually came from (catches `from jinja2 import Template; Template(x)`)."""
+    roots, alias = set(), {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                root = a.name.split(".")[0]
+                roots.add(root)
+                alias[a.asname or root] = a.name if a.asname else root
+        elif isinstance(n, ast.ImportFrom):
+            if n.module and n.level == 0:
+                roots.add(n.module.split(".")[0])
+                for a in n.names:
+                    if a.name != "*":
+                        alias[a.asname or a.name] = f"{n.module}.{a.name}"
+    return {"roots": roots, "alias": alias}
+
 
 CMD = re.compile(r"(?:^|\.)(system|popen|getoutput|getstatusoutput|create_subprocess_shell|create_subprocess_exec)$|(?:^|\.)(run|call|check_output|check_call|Popen)$")
 CMD_OBJ = re.compile(r"subprocess|^os$|\bos\.|commands|^sh$|\bsh\.|pexpect")
@@ -423,9 +522,93 @@ SQL = re.compile(r"(?:^|\.)(execute|executemany|executescript|text)$")
 DESER = re.compile(r"(?:^|\.)(loads?|load)$")
 DESER_OBJ = re.compile(r"pickle|cpickle|_pickle|dill|marshal|jsonpickle|shelve")
 
+# Argument/flag injection (CWE-88): CLIs where a tainted value in an argv ELEMENT (not the program,
+# no shell) can be smuggled as a malicious OPTION because the value is parsed before an end-of-options
+# `--` — e.g. `git clone --upload-pack=…` / git `--output=` (mcp-server-git CVE-2025-68144/68143/68145),
+# tar `--checkpoint-action=exec=…`, curl `-o/--config/-K`, rsync `-e`, find `-newer…/-fprintf`. This
+# DELIBERATELY overrides the "argv form = safe" rule, but ONLY for this set and ONLY when no `--`
+# sentinel precedes the tainted slot (and the value is not `!startswith('-')`-guarded, which the taint
+# engine already clears). ffmpeg is INTENTIONALLY EXCLUDED here: it would flip the existing deliberate
+# "vfx/pandoc" argv-FP test — flipping that TN is the tool owner's precision/recall call, not this rule's.
+DANGEROUS_CLI = {"git", "tar", "curl", "rsync", "find"}
+
+
+def _const_str(node):
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _prog_basename(node):
+    """Basename of a constant program path (`/usr/bin/git` -> `git`); None if the program isn't a literal."""
+    s = _const_str(node)
+    return s.replace("\\", "/").rsplit("/", 1)[-1] if s is not None else None
+
+
+def _kwarg(call, key):
+    """The AST value node of keyword `key` in a call, or None if absent."""
+    for kw in getattr(call, "keywords", []):
+        if kw.arg == key:
+            return kw.value
+    return None
+
+
+def _is_true(node):
+    return isinstance(node, ast.Constant) and node.value is True
+
+
+def _is_false(node):
+    return isinstance(node, ast.Constant) and node.value is False
+
 
 def taint_arg(args, taint):
     return any(refs_taint(a, taint) for a in args)
+
+
+def taint_call(call, taint):
+    """Tainted value in ANY positional OR keyword argument of a call. Positional-only `taint_arg` misses
+    the keyword form of a sink (`joblib.load(filename=path)`, `np.load(file=path, allow_pickle=True)`)."""
+    return taint_arg(call.args, taint) or any(refs_taint(kw.value, taint) for kw in call.keywords)
+
+
+def _leading_dash_guarded(fn, taint):
+    """Tainted names a leading-dash REJECT guard clears (`if x[0] == '-': raise`, `if x[0] in ('-','/'): return`).
+    Arg-injection-specific and kept LOCAL: the shared taint engine already clears the `x.startswith('-')`
+    form, but the first-character subscript comparison was unmodelled and produced a false positive on a
+    correctly-guarded `git clone <repo>`. Only credited for CWE-88 (a first-char check is not a general sink
+    guard), so it is intentionally NOT folded into `_validated_in`/`taint_of`."""
+    guarded = set()
+
+    def _dash_const(x):
+        return isinstance(x, ast.Constant) and isinstance(x.value, str) and x.value[:1] == "-"
+
+    def _first_char_sub(s):
+        # True ONLY for a subscript that reads the first character: x[0], x[:1], x[0:1].
+        # x[1], x[1:], x[-1], x[2:] do NOT prove "doesn't start with '-'" and must not clear taint.
+        sl = s.slice
+        if isinstance(sl, ast.Constant) and sl.value == 0:
+            return True
+        if isinstance(sl, ast.Slice) and sl.step is None:
+            lo_ok = sl.lower is None or (isinstance(sl.lower, ast.Constant) and sl.lower.value == 0)
+            hi_ok = isinstance(sl.upper, ast.Constant) and sl.upper.value == 1
+            return lo_ok and hi_ok
+        return False
+
+    for n in ast.walk(fn):
+        if not (isinstance(n, ast.If) and _body_bounces(n.body)):
+            continue
+        for sub in ast.walk(n.test):
+            if not isinstance(sub, ast.Compare):
+                continue
+            sides = [sub.left, *sub.comparators]
+            has_dash = any(_dash_const(s) for s in sides) or any(
+                isinstance(s, (ast.Tuple, ast.List)) and any(_dash_const(e) for e in s.elts) for s in sides)
+            if not has_dash:
+                continue
+            for s in sides:
+                if isinstance(s, ast.Subscript) and _first_char_sub(s):
+                    base = s.value
+                    if isinstance(base, ast.Name) and base.id in taint:
+                        guarded.add(base.id)
+    return guarded
 
 
 def has_shell_true(call):
@@ -447,7 +630,7 @@ def sql_built_from_taint(fn, taint):
     return built
 
 
-def analyze_fn(fn, seed, file, ctx, depth, visited, via):
+def analyze_fn(fn, seed, file, ctx, depth, visited, via, sql_seed=None):
     if not fn or id(fn) in visited or depth > MAX_DEPTH:
         return
     visited.add(id(fn))
@@ -456,15 +639,36 @@ def analyze_fn(fn, seed, file, ctx, depth, visited, via):
     where = f"MCP {label}"
     out = ctx["out"]
     idx = ctx["idx"]
+    caller_class = idx.get("__class_of__", {}).get(id(fn))
+    imports = idx.get("__imports__", {}).get(file) or {"roots": set(), "alias": {}}
+
+    def lib_imported(*libs):
+        return any(l in imports["roots"] for l in libs)
+
+    def qualify(nm):
+        """Expand a call's dotted name through this file's import aliases: `np.load` -> `numpy.load`,
+        bare `Template` (from `from jinja2 import Template`) -> `jinja2.Template`. Unknown heads pass through."""
+        if not nm:
+            return nm
+        head, _, rest = nm.partition(".")
+        base = imports["alias"].get(head)
+        return (base + ("." + rest if rest else "")) if base else nm
     # SSRF-specific taint: drop names a COMPLETE private-net guard protects, re-add names only an
     # INCOMPLETE (bypassable) guard "cleared". Other sinks keep the generic guard-cleared `taint`.
     ssrf_safe, ssrf_weak = ssrf_guard_sets(fn, seed, idx)
     ssrf_taint = (taint - ssrf_safe) | ssrf_weak
     sql_built = sql_built_from_taint(fn, taint)
+    dash_guarded = _leading_dash_guarded(fn, taint)  # names an `if x[0]=='-': raise` reject-guard clears (CWE-88)
+    # Params the caller passed a raw-SQL-interpolated expression to carry the same "built-from-taint"
+    # status through the forward (e.g. handle_call_tool -> db._execute_query -> cursor.execute(query)).
+    if sql_seed:
+        sql_built = sql_built | sql_seed
 
     def emit(_id, cwe, sev, title, detail, line):
         out.append({"id": _id, "cwe": cwe, "severity": sev, "title": f"{title} in {where}",
                     "detail": detail, "file": file, "line": line, "handler": label})
+
+    _forwards = {}  # id(cfn) -> {cfn, cfile, params, seed, sql_seed, name} — aggregated per callee
 
     for n in ast.walk(fn):
         if isinstance(n, ast.Call):
@@ -487,6 +691,27 @@ def analyze_fn(fn, seed, file, ctx, depth, visited, via):
                     if isinstance(prog, (ast.List, ast.Tuple)) and prog.elts and refs_taint(prog.elts[0], taint):
                         emit("cmd-injection", "CWE-78", "HIGH", "Tool input chooses the program executed",
                              f"Attacker-influenced MCP input is the PROGRAM in `{name}(...)` (argv form) — it runs an arbitrary binary. Pin the program; pass user data only as fixed-position arguments.", n.lineno)
+                    elif isinstance(prog, (ast.List, ast.Tuple)) and prog.elts and _prog_basename(prog.elts[0]) in DANGEROUS_CLI:
+                        # NEW Rule A -- argument/flag injection (CWE-88). Program is a FIXED dangerous CLI,
+                        # but a tainted value sits in a later argv slot with NO `--` end-of-options sentinel
+                        # before it, so a value beginning with `-` is parsed as an OPTION (not data): e.g.
+                        # git `--upload-pack=`/`--output=` (mcp-server-git CVE-2025-68144/68143/68145),
+                        # tar `--checkpoint-action=exec=`, curl `-o/-K`, rsync `-e`, find `-fprintf`. Shell
+                        # metachars are inert in argv form, but flags are not. A literal `--` before the
+                        # tainted slot suppresses it; a `!startswith('-')` guard already clears the value.
+                        base = _prog_basename(prog.elts[0])
+                        seen_ddash = False
+                        for el in prog.elts[1:]:
+                            if _const_str(el) == "--":
+                                seen_ddash = True
+                                continue
+                            # Clear ONLY a bare guarded Name used verbatim; a transformed expression of it
+                            # (`repo.strip()`, `repo[1:]`) is a DIFFERENT string the leading-dash check never vetted.
+                            el_dash_cleared = isinstance(el, ast.Name) and el.id in dash_guarded
+                            if not seen_ddash and refs_taint(el, taint) and not el_dash_cleared:
+                                emit("arg-injection", "CWE-88", "HIGH", "Tool input is an unseparated argument to a dangerous CLI",
+                                     f"Attacker-influenced MCP input is passed to `{base}` in `{name}(...)` with no `--` end-of-options separator before it, so a value starting with `-` is parsed as a `{base}` OPTION (file-write/exec/config flags), not data — argument injection. Insert a literal `--` before user arguments, or reject values beginning with `-`.", n.lineno)
+                                break
 
             if last in ("eval", "exec", "compile") and not name.count(".") and taint_arg(args, taint):
                 emit("code-exec", "CWE-94", "HIGH", "Tool input reaches a code-execution sink",
@@ -513,37 +738,122 @@ def analyze_fn(fn, seed, file, ctx, depth, visited, via):
                 emit("sql-injection", "CWE-89", "HIGH", "Tool input is interpolated into a raw SQL query",
                      f"Attacker-influenced MCP input is f-string/%/+ interpolated into `{name}(...)` instead of bound parameters — SQL injection.", n.lineno)
 
-            if DESER.search(name) and DESER_OBJ.search(name) and taint_arg(args, taint):
+            if DESER.search(name) and DESER_OBJ.search(name) and taint_call(n, taint):
                 emit("deserialization", "CWE-502", "HIGH", "Tool input is deserialized with an unsafe loader",
                      f"Attacker-influenced MCP input flows into `{name}(...)` (pickle/dill/marshal) — deserializing untrusted data is arbitrary code execution.", n.lineno)
-            if name.endswith("yaml.load") and taint_arg(args, taint):
+            qn_jp = qualify(name)
+            if "jsonpickle" in qn_jp.split(".") and qn_jp.rsplit(".", 1)[-1] in ("decode", "restore") and taint_call(n, taint):
+                emit("deserialization", "CWE-502", "HIGH", "Tool input is deserialized with an unsafe loader",
+                     f"Attacker-influenced MCP input flows into `{name}(...)` — jsonpickle reconstructs arbitrary Python objects from the payload's type tags (code execution), not plain JSON; `decode` and `Unpickler.restore` are the same unsafe path. Use `json.loads`.", n.lineno)
+            if name.endswith("yaml.load") and taint_call(n, taint):
                 safe = any(kw.arg == "Loader" and dotted(kw.value).endswith(("SafeLoader", "CSafeLoader")) for kw in n.keywords)
                 if not safe:
                     emit("deserialization", "CWE-502", "HIGH", "Tool input is parsed with unsafe yaml.load",
                          "Attacker-influenced MCP input goes to `yaml.load(...)` without SafeLoader — can execute arbitrary Python. Use `yaml.safe_load`.", n.lineno)
+
+            # Class-5 ML model-file deserialization (OWASP LLM03 supply-chain, CWE-502): loaders that can
+            # EXECUTE code when the loaded path/bytes are attacker-influenced. Gated on a tainted arg, so a
+            # constant/pinned local artifact (the dev's own choice) is never flagged. Each loader keeps its
+            # specific safe-mode guard; formats that cannot execute (safetensors / json / numpy without
+            # allow_pickle / torch weights_only) are never flagged. Anchors: CVE-2024-5998 (FAISS pickle),
+            # CVE-2025-1550/8747/9906 (Keras Lambda + safe_mode bypass).
+            if taint_call(n, taint):
+                ml = None  # (severity, detail)
+                # Resolve the callee through this file's import aliases FIRST: `from joblib import load`,
+                # `from numpy import load`, `load_model as lm` all map to their true module path. The
+                # bare-method loaders then require the QUALIFIED name to resolve UNDER the real library, so a
+                # `store.load_model()` on a local object (unresolvable) and `safetensors.torch.load_model` (the
+                # SAFE loader, resolves under safetensors) are never mislabeled as a keras/FAISS RCE.
+                qn_ml = qualify(name)
+                seg_ml = set(qn_ml.split("."))
+                qlast = qn_ml.rsplit(".", 1)[-1]  # loader method AFTER alias resolution (`lm` -> `load_model`)
+                if qn_ml.endswith("joblib.load"):
+                    ml = ("HIGH", "`joblib.load(...)` is pickle-backed — an attacker-influenced artifact is code execution. Require a pinned-hash local path or a non-pickle format.")
+                elif qn_ml.endswith("torch.load") and "safetensors" not in seg_ml:
+                    if _is_false(_kwarg(n, "weights_only")):
+                        ml = ("HIGH", "`torch.load(..., weights_only=False)` unpickles arbitrary objects — an attacker-influenced checkpoint is code execution. Drop weights_only=False (default True since torch 2.6) or use safetensors.")
+                    # bare torch.load / weights_only=True is safe-by-default on torch>=2.6 -> not flagged
+                elif qn_ml.endswith(("numpy.load", "np.load")):
+                    if _is_true(_kwarg(n, "allow_pickle")):
+                        ml = ("HIGH", "`numpy.load(..., allow_pickle=True)` unpickles arbitrary objects from an attacker-influenced .npy/.npz — code execution. Drop allow_pickle=True (default False).")
+                elif qlast == "load_model" and ({"keras", "tensorflow"} & seg_ml):
+                    if _is_true(_kwarg(n, "safe_mode")):
+                        ml = ("LOW", "Keras `load_model(...)` with safe_mode=True is only a PARTIAL guard — Lambda-layer bypasses exist (CVE-2025-1550/8747/9906). Prefer a non-executable export (SavedModel / weights-only).")
+                    else:
+                        ml = ("HIGH", "Keras `load_model(...)` runs a Lambda-layer payload from an attacker-influenced .keras/.h5 model — code execution. Set safe_mode=True (partial) and prefer a non-executable export.")
+                elif qlast == "from_pretrained" and _kwarg(n, "trust_remote_code") is not None and (_is_true(_kwarg(n, "trust_remote_code")) or refs_taint(_kwarg(n, "trust_remote_code"), taint)):
+                    ml = ("HIGH", "`from_pretrained(..., trust_remote_code=...)` executes the model repo's own Python on load — a literal True, or an attacker-influenced flag the caller can set True, is remote code execution. Set trust_remote_code=False and pin a vetted revision.")
+                elif qlast in ("deserialize_from_bytes", "load_local") and ({"faiss", "langchain", "langchain_community"} & seg_ml):
+                    ml = ("HIGH", f"FAISS `{qlast}(...)` is pickle-backed (CVE-2024-5998) — an attacker-influenced index is code execution. Require a pinned-hash local path.")
+                if ml:
+                    emit("deserialization", "CWE-502", ml[0], "Tool input selects or supplies a model loaded by an unsafe ML deserializer",
+                         f"Attacker-influenced MCP input reaches `{name}(...)`. {ml[1]}", n.lineno)
+
+            # NEW Rule B -- SSTI (CWE-1336): a tainted value is the TEMPLATE BODY (not a template VARIABLE)
+            # of a LangChain/Jinja2 template. Rendering an attacker-controlled template is attribute-traversal
+            # / code execution. The designed-safe use -- a CONSTANT template whose named variables are filled
+            # from user data -- is NOT flagged (the template arg is a literal, so it never carries taint).
+            # Anchor: CVE-2025-65106 (langchain-core PromptTemplate jinja2 attribute traversal). Sinks: Jinja2
+            # `Template(source)` / `Environment().from_string(source)` (incl. the bare `from jinja2 import
+            # Template; Template(x)` form via import-alias resolution), and LangChain `.from_template` /
+            # `PromptTemplate(template=)`. Each accepts the body positionally or by keyword.
+            tmpl_arg = None
+            qn = qualify(name)
+            # LangChain arms resolve the callee under the langchain family, so a `Widget.from_template()` on an
+            # unrelated local object is not mislabeled as SSTI. (from_string keeps a file-level jinja2 gate: its
+            # receiver is usually a local `env = Environment()`, which import-aliases cannot resolve.)
+            lc = bool({"langchain", "langchain_core", "langchain_community"} & set(qn.split(".")))
+            if last == "from_template" and lc:
+                tmpl_arg = args[0] if args else _kwarg(n, "template")
+            elif qn.endswith("jinja2.Template"):
+                tmpl_arg = args[0] if args else (_kwarg(n, "source") or _kwarg(n, "template"))
+            elif last == "from_string" and lib_imported("jinja2"):
+                tmpl_arg = args[0] if args else (_kwarg(n, "source") or _kwarg(n, "template"))
+            elif last in ("PromptTemplate", "ChatPromptTemplate") and lc:
+                tmpl_arg = _kwarg(n, "template") or (args[0] if args else None)
+            if tmpl_arg is not None and refs_taint(tmpl_arg, taint):
+                emit("ssti", "CWE-1336", "HIGH", "Tool input is used as a template body (SSTI)",
+                     f"Attacker-influenced MCP input is the TEMPLATE passed to `{name}(...)`, not a template variable — a crafted template performs attribute traversal / code execution (cf. CVE-2025-65106). Keep the template a trusted constant and pass user data only as named variables; a SandboxedEnvironment reduces but does not remove the risk.", n.lineno)
 
             # ReDoS (CWE-1333): attacker controls the regex PATTERN (first arg of re.compile/match/search/...).
             if RE_PATTERN_FUNC.match(last) and name.split(".")[0] in ("re", "regex") and args and refs_taint(args[0], taint):
                 emit("redos", "CWE-1333", "HIGH", "Tool input is used as a regular-expression pattern",
                      f"Attacker-influenced MCP input is the pattern of `{name}(...)` — a crafted regex causes catastrophic backtracking (ReDoS), hanging the worker. Treat tool input as a literal (re.escape) rather than a pattern.", n.lineno)
 
-            # cross-function forward (not into guards)
+            # cross-function forward (not into guards) — accumulated below, not emitted per site.
             if not is_sanitized(n):
-                resolved = resolve_call(n.func, idx)
+                resolved = resolve_call(n.func, idx, caller_class=caller_class)
                 if resolved and id(resolved[0]) not in visited:
                     cfn, cfile = resolved
                     params = fn_params(cfn)
-                    next_seed = set()
+                    key = id(cfn)
+                    entry = _forwards.setdefault(key, {"cfn": cfn, "cfile": cfile, "params": params,
+                                                        "seed": set(), "sql_seed": set(), "name": name})
                     for i, a in enumerate(args):
-                        if refs_taint(a, taint) and i < len(params):
-                            next_seed.add(params[i])
+                        if i < len(params) and refs_taint(a, taint):
+                            entry["seed"].add(params[i])
+                            # If the caller is passing a raw-SQL-interpolated expression (f-string,
+                            # %-format, or +-concat on a tainted value), inherit that "built-from-taint"
+                            # status to the callee's parameter — otherwise `_execute_query(f"SELECT …")`
+                            # followed by `cursor.execute(query)` is silently missed. Aggregating across
+                            # ALL call sites to the same callee means a first visit with plain-string
+                            # args does not lock the sql_seed to empty for later raw-SQL sites.
+                            if raw_sql_arg(a) or (isinstance(a, ast.Name) and a.id in sql_built):
+                                entry["sql_seed"].add(params[i])
                     for kw in n.keywords:
                         if kw.arg and refs_taint(kw.value, taint) and kw.arg in params:
-                            next_seed.add(kw.arg)
-                    if next_seed:
-                        analyze_fn(cfn, next_seed, cfile, ctx, depth + 1, visited, f"{via} -> {name}" if via else name)
+                            entry["seed"].add(kw.arg)
+                            if raw_sql_arg(kw.value) or (isinstance(kw.value, ast.Name) and kw.value.id in sql_built):
+                                entry["sql_seed"].add(kw.arg)
 
-        # secret exposure: whole os.environ (not os.environ['X'])
+    # Fire each cross-forward once with the UNION of seeds from every call site that reaches it.
+    for entry in _forwards.values():
+        if entry["seed"] and id(entry["cfn"]) not in visited:
+            analyze_fn(entry["cfn"], entry["seed"], entry["cfile"], ctx, depth + 1, visited,
+                       f"{via} -> {entry['name']}" if via else entry["name"],
+                       sql_seed=entry["sql_seed"] or None)
+
+    # secret exposure: whole os.environ (not os.environ['X'])
     _scan_environ(fn, where, label, file, out)
 
 
@@ -735,6 +1045,7 @@ def scan_project(path):
         except SyntaxError:
             continue
     idx = build_index([(f, t) for f, t, _ in parsed])
+    idx["__imports__"] = {f: build_imports(t) for f, t, _ in parsed}  # per-file import facts for sink gating
     fastapi_mcp = any(re.search(r"fastapi[_-]?mcp|FastApiMCP", s) for _, _, s in parsed)
     autogen = any(re.search(r"\b(py)?autogen\b", s) for _, _, s in parsed)
     out = []

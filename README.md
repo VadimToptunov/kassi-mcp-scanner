@@ -65,6 +65,41 @@ python3 py/mcpscan.py server.py               # Python analyzer standalone (emit
 Python files are handed to `py/mcpscan.py` via `python3`; if `python3` isn't installed they're skipped
 with a notice (the TS/JS scan is unaffected).
 
+## Precision & recall (measured)
+
+Measured on **48 hand-labeled real-world cases**: FP sites whose scanner findings turned out
+false under hand inspection, plus TP cases drawn from publicly disclosed MCP CVEs (godot-mcp
+/ CVE-2026-25546, aws-mcp / CVE-2026-5059, sf-mcp-server / CVE-2026-26029, awesome-cursor-mpc-server
+/ CVE-2026-7629, command-executor-mcp-server / CVE-2026-7593, mcp-server-semgrep / CVE-2026-7446,
+apache/doris-mcp-server / CVE-2025-66335, modelcontextprotocol/typescript-sdk UriTemplate /
+CVE-2026-0621, GLips/Figma-Context-MCP / CVE-2025-53967, QuantGeekDev/mcp-framework /
+CVE-2026-39313), from GHSA-f897-62hf-6gxq against the MCP TypeScript SDK itself (unbounded
+body + JSON-RPC batch), and from the Damn-Vulnerable-MCP-Server, MCPGoat, CKAN-MCP-Server,
+and Anthropic's archived sqlite reference MCP (the Trend-Micro-reported classic SQLi) pre-fix
+commits. Each case names one labeled fact — "detector X must fire at this file:line" or
+"detector X must not fire here" — and the harness clones at the pinned commit SHA, runs the
+scanner, and scores a hit/miss/clean/polluted per case. Precision and recall are reported per
+detector class:
+
+```
+sql-injection       P=100%  R=100%   (4 hits: archived sqlite-MCP ×2, Doris CVE-2025-66335, MCPGoat SQLi; 3 FP sites clean)
+cmd-injection       P=100%  R=100%   (8 hits: 6 CVEs + figma CVE-2025-53967 + MCPGoat network_ping, 5 FP sites clean)
+path-traversal      P=100%  R=100%   (4 hits, 3 FP sites clean)
+code-exec           P=100%  R=100%   (aws-mcp runInContext + DVMCP challenge 8)
+tool-poisoning      P=100%  R=100%   (4 hits on DVMCP <IMPORTANT>-wrapped injections)
+ssrf                P=100%  R=100%   (2 hits on CKAN-MCP pre-fix, 1 git-mcp FP site clean)
+unbounded-body      P=100%  R=100%   (2 hits: MCP TypeScript SDK + mcp-framework CVE-2026-39313, 3 FP sites clean)
+unbounded-batch     P=100%  R=100%   (1 hit on MCP TypeScript SDK pre-fix, 1 FP site clean)
+redos               P=100%  R=100%   (1 hit: MCP TypeScript SDK UriTemplate CVE-2026-0621, 3 FP sites clean)
+prototype-pollution —                 (1 git-mcp FP site clean — simple-git merge filter)
+
+overall             P=100%  R=100%   (48 cases)
+```
+
+Reproduce with `tsx benchmark/run.ts` (clones each labeled repo on first run; cache is in
+`.benchmark-cache/`). See [`benchmark/README.md`](benchmark/README.md) for the labeling
+format and how to add a case.
+
 ## Honest scope
 
 - **Cross-function / cross-file resolution (TS/JS *and* Python):** real servers register a thin wrapper
