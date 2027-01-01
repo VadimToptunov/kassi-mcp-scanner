@@ -28,6 +28,13 @@ INJECTION = re.compile(
     re.I,
 )
 INVISIBLE = re.compile("[​-‏‪-‮⁠-⁤﻿\U000e0000-\U000e007f]")
+# conversation / chat-template turn markers — if untrusted input is interpolated into a literal that
+# carries these, forged "User:"/"Assistant:" lines in the input merge with the real transcript
+# (history-spoofing / turn-structure injection). See kassi-agent-redteam history-spoof scenarios.
+ROLE_MARKER = re.compile(
+    r"(?mi)(?:^|\\n|\n)\s*(?:system|user|assistant|human|ai)\s*:"
+    r"|<\|im_(?:start|end)\|>|<\|(?:system|user|assistant)\|>|\[/?INST\]|<<SYS>>"
+)
 HANDLER_DECO = re.compile(r"(?:^|\.)(tool|call_tool|resource|read_resource|prompt|get_prompt)$")
 SKIP_PARAMS = {"self", "cls", "ctx", "context"}
 SKIP_DIRS = {"node_modules", ".git", "venv", ".venv", "__pycache__", "build", "dist", ".tox", "site-packages",
@@ -1032,6 +1039,55 @@ def collect_files(path):
     return out
 
 
+def _handler_params(fn):
+    a = fn.args
+    names = [p.arg for p in (getattr(a, "posonlyargs", []) + a.args + a.kwonlyargs)]
+    if a.vararg:
+        names.append(a.vararg.arg)
+    if a.kwarg:
+        names.append(a.kwarg.arg)
+    return {n for n in names if n not in SKIP_PARAMS}
+
+
+def _refs_param(expr, params):
+    return any(isinstance(n, ast.Name) and n.id in params for n in ast.walk(expr))
+
+
+def scan_prompt_structure(fn, file, label, out):
+    """CWE-1427: tool/prompt input interpolated into a literal carrying chat-transcript role markers.
+    Forged role lines in that input merge with the real transcript (history-spoofing / turn-structure
+    injection). Precise by construction: requires BOTH a role-marker literal AND an interpolated handler
+    parameter, so it does not fire on plain prompt text or on logging of trusted constants."""
+    params = _handler_params(fn)
+    if not params:
+        return
+    for node in ast.walk(fn):
+        lit, tainted = "", False
+        if isinstance(node, ast.JoinedStr):  # f-string
+            lit = "".join(v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str))
+            tainted = any(isinstance(v, ast.FormattedValue) and _refs_param(v.value, params) for v in node.values)
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format"
+              and isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)):
+            lit = node.func.value.value
+            tainted = any(_refs_param(a, params) for a in node.args) or any(_refs_param(k.value, params) for k in node.keywords)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
+            lit = node.left.value  # printf-style "%s" formatting
+            tainted = _refs_param(node.right, params)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):  # "literal" + param concat
+            parts = [node.left, node.right]
+            lit = "".join(p.value for p in parts if isinstance(p, ast.Constant) and isinstance(p.value, str))
+            tainted = any(not isinstance(p, ast.Constant) and _refs_param(p, params) for p in parts)
+        if tainted and ROLE_MARKER.search(lit):
+            out.append({"id": "prompt-structure-injection", "cwe": "CWE-1427", "severity": "MEDIUM",
+                        "title": f"Untrusted input rendered into a chat-transcript structure in MCP {label}",
+                        "detail": f"The {label} interpolates tool input into a string containing conversation role markers "
+                                  f"(User:/Assistant:/system / chat-template tokens). Forged role lines in the input merge with "
+                                  f"the real transcript — history-spoofing / turn-structure injection. Delimit or escape untrusted "
+                                  f"content from the transcript structure (e.g. a fenced data block, never raw role-prefixed lines).",
+                        "file": file, "line": getattr(node, "lineno", 0), "handler": label})
+            return  # one per handler
+
+
 def scan_project(path):
     parsed = []
     for f in collect_files(path):
@@ -1070,6 +1126,7 @@ def scan_project(path):
                             "detail": f'The {label} docstring/description contains model-directed instructions ("{s[:60].strip()}…") — a malicious or rug-pulled server steering the client model.',
                             "file": file, "line": node.lineno, "handler": label})
                 break
+        scan_prompt_structure(node, file, label, out)  # CWE-1427 turn-structure (history-spoof) injection
         analyze_fn(node, handler_sources(node, fastapi=fastapi_mcp), file, {"idx": idx, "out": out, "label": label}, 0, set(), "")
 
     for file, tree, src in parsed:

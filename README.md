@@ -18,6 +18,7 @@ Docker needed.
 | id | CWE | sink |
 |---|---|---|
 | `cmd-injection` | CWE-78 | `child_process`/`execa`/`` $`…` `` (JS); `subprocess`/`os.system`/`shell=True` (Py) |
+| `arg-injection` | CWE-88 | **Py**: tool input is an argv element of a dangerous CLI (`git`/`tar`/`curl`/`rsync`/`find`) with no `--` end-of-options sentinel before it, so a value starting with `-` is parsed as an option (mcp-server-git CVE-2025-68144 class). A literal `--`, or a `!startswith('-')` reject-guard, clears it; `ffmpeg` is intentionally excluded (owner's argv-FP calibration) |
 | `code-exec` | CWE-94 | `eval`/`Function`/`vm` (JS); `eval`/`exec`/`compile` (Py) |
 | `path-traversal` | CWE-22 | `fs.*` / `open()` / `pathlib` with a tainted path (basename-guarded paths are cleared) |
 | `ssrf` | CWE-918 | `fetch`/`axios`/`http` (JS); `requests`/`httpx`/`urllib` (Py) — tainted URL=HIGH, body=MEDIUM |
@@ -27,7 +28,8 @@ Docker needed.
 | `sql-injection` | CWE-89 | tainted value interpolated into a raw query (parameterized is safe) |
 | `prototype-pollution` | CWE-1321 | **JS**: tool input into a recursive deep-merge / nested-set (`merge`/`defaultsDeep`/`_.set`) with no `__proto__`/`constructor` key guard |
 | `redos` | CWE-1333 | tool input compiled into a regex (`new RegExp`/`re.compile`) or used as the pattern of `match`/`search`/`sub`… = HIGH; tool input matched against a catastrophic-backtracking literal = MEDIUM |
-| `deserialization` | CWE-502 | **Py**: `pickle`/`dill`/`marshal` loads, or `yaml.load` without SafeLoader, on tainted input |
+| `deserialization` | CWE-502 | **Py**: `pickle`/`dill`/`marshal` loads, or `yaml.load` without SafeLoader, on tainted input; plus ML model-file loaders that execute on a tainted path/bytes — `joblib.load`, `torch.load(weights_only=False)`, `numpy.load(allow_pickle=True)`, Keras `load_model` (Lambda; `safe_mode=True`=LOW partial), `from_pretrained(trust_remote_code=True)`, FAISS `load_local`/`deserialize_from_bytes`. Safe-by-default formats (safetensors, json, torch/numpy defaults, pinned-constant paths) are never flagged |
+| `ssti` | CWE-1336 | **Py**: tool input is the **template body** (not a template variable) of LangChain `PromptTemplate`/`from_template` or `jinja2.Template` — attribute-traversal / code exec (CVE-2025-65106 class). A constant template with user data only in named variables is the designed-safe use and is not flagged |
 | `tool-poisoning` | CWE-94 | prompt-injection text or invisible unicode hidden in a tool's **description/docstring** |
 | `unsafe-autonomy` | CWE-841 | a high-stakes tool whose **description** steers the model to act with no human gate: removes the confirmation step (MEDIUM), or invites unattended auto-retry/recurring money moves with no idempotency affordance (LOW) |
 | `secret-exposure` | CWE-200 | the whole `process.env` / `os.environ` object used (not a single named var) |

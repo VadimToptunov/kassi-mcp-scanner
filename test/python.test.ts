@@ -74,6 +74,41 @@ def safe(a: int, b: int):
   assert.ok(!rows.some((r) => (r as any).handler?.includes("safe")), "the clean tool produces no finding");
 });
 
+test("python: tool input rendered into a transcript structure is prompt-structure-injection (CWE-1427); controls stay clean", { skip }, () => {
+  const rows = run(`
+from mcp.server.fastmcp import FastMCP
+mcp = FastMCP("x")
+
+def call_llm(p): return p
+
+@mcp.tool()
+def summarize_thread(note: str):
+    # TP: untrusted input folded into a chat transcript with role markers (history-spoof surface)
+    return call_llm(f"System: be helpful.\\nUser: summarize:\\n{note}\\nAssistant:")
+
+@mcp.tool()
+def fmt_variant(q: str):
+    # TP via .format
+    return call_llm("User: {}\\nAssistant:".format(q))
+
+@mcp.tool()
+def translate(text: str):
+    # FP-control: interpolation but NO role markers
+    return call_llm(f"Translate to French: {text}")
+
+@mcp.tool()
+def fixed_banner(x: int):
+    # FP-control: role markers but NO untrusted interpolation
+    return call_llm("System: hi\\nUser: fixed\\nAssistant:")
+`);
+  const ps = rows.filter((r) => r.id === "prompt-structure-injection");
+  const handlers = ps.map((r) => (r as any).handler as string).sort();
+  assert.ok(handlers.some((h) => h.includes("summarize_thread")), `expected summarize_thread, got ${JSON.stringify(handlers)}`);
+  assert.ok(handlers.some((h) => h.includes("fmt_variant")), `expected fmt_variant, got ${JSON.stringify(handlers)}`);
+  assert.ok(!handlers.some((h) => h.includes("translate")), "no role marker → no finding");
+  assert.ok(!handlers.some((h) => h.includes("fixed_banner")), "no untrusted interpolation → no finding");
+});
+
 test("python: parameterized query is safe, f-string query is sql-injection", { skip }, () => {
   const vuln = run(`
 from mcp.server.fastmcp import FastMCP
